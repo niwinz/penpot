@@ -11,7 +11,7 @@
   snapshots and rows deleted on purpose. A revision or a manual version
   without a date follows the file: the trash does not date it, and the
   collector removes it with the expired file.
-  Legacy revisions keep the one-hour schedule they were born with."
+  The upgrade removes legacy ephemeral revisions once."
   (:require
    [app.binfile.common :as bfc]
    [app.common.time :as ct]
@@ -20,16 +20,22 @@
    [app.features.fdata :as fdata]
    [app.features.file-changes :as fchanges]
    [app.features.file-snapshots :as fsnap]
-   [app.jobs :as jobs]
    [app.rpc :as-alias rpc]
    [app.rpc.commands.files :as files]
    [app.tasks.file-purge-data :as purge-data]
    [app.util.blob :as blob]
+   [app.util.migrations :as mg]
    [backend-tests.helpers :as th]
    [clojure.test :as t]))
 
 (t/use-fixtures :once th/state-init)
 (t/use-fixtures :each th/database-reset)
+
+(def ^:private reset-legacy-payload-marks
+  (mg/resource "app/migrations/sql/0180-reset-legacy-file-data-deletion-marks.sql"))
+
+(def ^:private delete-ephemeral-revisions
+  (mg/resource "app/migrations/sql/0181-delete-ephemeral-file-revisions.sql"))
 
 (def ^:private test-now
   "The instant every test pins the clock to. Whole seconds on purpose: a value
@@ -48,10 +54,8 @@
                                  :project-id (:default-project-id profile)})]))
 
 (defn- insert-change
-  "Inserts a `file_change` row directly, so the test builds the exact shape it
-  needs. A revision carries only `changes`, a snapshot carries `label`, and a
-  legacy payload row carries `data` without a label. Returns the new row id."
-  [file-id {:keys [label data changes created-at deleted-at created-by revn]
+  "Inserts a `file_change` row of the specified kind and returns its id."
+  [file-id {:keys [kind label data changes created-at deleted-at created-by revn]
             :or {revn 1}}]
   (let [created-at (or created-at (ct/now))
         id         (uuid/next)]
@@ -65,7 +69,7 @@
                     :version    0
                     :created-by (or created-by "system")
                     :label      label
-                    :kind       (if label fchanges/snapshot-kind fchanges/revision-kind)
+                    :kind       kind
                     :data       data
                     :changes    changes}
                    {::db/return-keys false})
@@ -75,7 +79,8 @@
   "A revision written under the old one-hour expiry policy. It predates the
   revision payload, so it has no row in `file_data`."
   [file-id created-at]
-  (insert-change file-id {:created-at created-at
+  (insert-change file-id {:kind       fchanges/revision-kind
+                          :created-at created-at
                           :changes    (blob/encode {:foo "bar"})
                           :deleted-at (ct/plus created-at revision-lifetime)}))
 
@@ -157,26 +162,17 @@
     (th/run-pending-restore)
     (-> result :result th/consume-sse peek peek)))
 
-(defn- purge-file
-  [file-id]
-  (let [job-id (jobs/submit th/*system* {::jobs/name :purge-file
-                                         ::jobs/queue :purge
-                                         ::jobs/params {:file-id file-id
-                                                        :reason {:version 1
-                                                                 :root {:type :file :id file-id}}}})]
-    (th/execute-job th/*system* (jobs/get-job th/*system* job-id))))
-
 (defn- run-while-restore-holds-file-lock
   [profile file deadline f]
   (let [restore  @#'files/restore-selection
         admitted (promise)
         release  (promise)]
     (with-redefs-fn {#'files/restore-selection
-                     (fn [cfg scope generation]
+                     (fn [cfg scope]
                        (deliver admitted true)
                        (when (= ::timeout (deref release 15000 ::timeout))
                          (throw (ex-info "Timed out waiting for GC" {})))
-                       (restore cfg scope generation))}
+                       (restore cfg scope))}
       (fn []
         (let [restoring (future
                           (binding [ct/*clock* (ct/fixed-clock (ct/minus deadline (ct/duration {:millis 1})))]
@@ -193,12 +189,91 @@
   (binding [ct/*clock* (ct/fixed-clock test-now)]
     (let [[_ file]       (create-file 1)
           file-id        (:id file)
-          trash-at       (ct/in-future {:days 30})
-          snapshot-at    (ct/in-future {:days 7})
-          snapshot-id    (insert-change file-id {:label "Automatic" :deleted-at snapshot-at})]
+          trash-date     (ct/plus test-now (ct/duration {:days 30}))
+          version-date   (ct/plus test-now (ct/duration {:days 7}))
+          inherited-id   (insert-change file-id {:kind fchanges/snapshot-kind :label "inherited" :deleted-at trash-date})
+          explicit-id    (insert-change file-id {:kind fchanges/snapshot-kind :label "deleted" :deleted-at version-date :revn 2})]
+      (th/db-update! :file {:deleted-at trash-date} {:id file-id})
+      (insert-file-data file-id inherited-id {:type "snapshot" :created-at test-now :deleted-at trash-date})
+      (insert-file-data file-id explicit-id {:type "snapshot" :created-at test-now :deleted-at trash-date})
+      (restore-file file-id)
+      (t/is (nil? (:deleted-at (find-change inherited-id))))
+      (t/is (= trash-date (:deleted-at (find-file-data file-id inherited-id))))
+      (t/is (= version-date (:deleted-at (find-change explicit-id))))
+      (t/is (= trash-date (:deleted-at (find-file-data file-id explicit-id)))))))
+
+(t/deftest restore-reconciles-only-dates-matching-the-file
+  (binding [ct/*clock* (ct/fixed-clock test-now)]
+    (let [[_ file]     (create-file 1)
+          file-id      (:id file)
+          trash-at     (ct/in-future {:days 30})
+          other-at     (ct/in-future {:days 7})
+          revision-id  (insert-change file-id {:kind fchanges/revision-kind :deleted-at trash-at})
+          missing-id   (insert-change file-id {:kind fchanges/snapshot-kind :label "missing" :deleted-at trash-at :revn 2})
+          fragment-id  (uuid/next)
+          separate-id  (uuid/next)]
       (th/db-update! :file {:deleted-at trash-at} {:id file-id})
+      (th/db-update! :file-data {:deleted-at trash-at} {:file-id file-id :id file-id})
+      (insert-file-data file-id revision-id {:created-at test-now :deleted-at trash-at})
+      (insert-file-data file-id fragment-id {:type "fragment" :created-at test-now :deleted-at trash-at})
+      (insert-file-data file-id separate-id {:type "fragment" :created-at test-now :deleted-at other-at})
+      (restore-file file-id)
+      (t/is (= trash-at (:deleted-at (find-file-data file-id file-id))))
+      (t/is (= trash-at (:deleted-at (find-file-data file-id revision-id))))
+      (t/is (nil? (:deleted-at (find-change revision-id))))
+      (t/is (nil? (:deleted-at (find-change missing-id))))
+      (t/is (= trash-at (:deleted-at (find-file-data file-id fragment-id))))
+      (t/is (= other-at (:deleted-at (find-file-data file-id separate-id)))))))
+
+(t/deftest restore-without-a-file-deadline-preserves-child-dates
+  (binding [ct/*clock* (ct/fixed-clock test-now)]
+    (let [[_ file]    (create-file 1)
+          file-id     (:id file)
+          deadline    (ct/in-future {:days 7})
+          snapshot-id (insert-change file-id {:kind fchanges/snapshot-kind :label "version" :deleted-at deadline})]
+      (insert-file-data file-id snapshot-id {:type "snapshot" :created-at test-now :deleted-at deadline})
+      (restore-file file-id)
+      (t/is (= deadline (:deleted-at (find-change snapshot-id))))
+      (t/is (= deadline (:deleted-at (find-file-data file-id snapshot-id)))))))
+
+(t/deftest restore-preserves-payload-marks-and-distinct-revision-dates
+  (binding [ct/*clock* (ct/fixed-clock test-now)]
+    (let [[_ file]    (create-file 1)
+          file-id     (:id file)
+          trash-at    (ct/in-future {:days 30})
+          revision-at (ct/in-future {:days 7})
+          revision-id (insert-change file-id {:kind fchanges/revision-kind :deleted-at revision-at})]
+      (th/db-update! :file {:deleted-at trash-at} {:id file-id})
+      (insert-file-data file-id revision-id {:created-at test-now :deleted-at trash-at})
+      (restore-file file-id)
+      (t/is (= revision-at (:deleted-at (find-change revision-id))))
+      (t/is (= trash-at (:deleted-at (find-file-data file-id revision-id)))))))
+
+(t/deftest restore-does-not-modify-unpaired-legacy-payloads
+  (binding [ct/*clock* (ct/fixed-clock test-now)]
+    (let [[_ file]    (create-file 1)
+          file-id     (:id file)
+          trash-at    (ct/in-future {:days 30})
+          revision-id (uuid/next)
+          snapshot-id (uuid/next)]
+      (th/db-update! :file {:deleted-at trash-at} {:id file-id})
+      (insert-file-data file-id revision-id {:created-at test-now :deleted-at trash-at})
       (insert-file-data file-id snapshot-id {:type "snapshot" :created-at test-now :deleted-at trash-at})
       (restore-file file-id)
+      (t/is (= trash-at (:deleted-at (find-file-data file-id revision-id))))
+      (t/is (= trash-at (:deleted-at (find-file-data file-id snapshot-id)))))))
+
+(t/deftest snapshot-deletion-after-file-restore-only-marks-history
+  (binding [ct/*clock* (ct/fixed-clock test-now)]
+    (let [[_ file]    (create-file 1)
+          file-id     (:id file)
+          trash-at    (ct/in-future {:days 30})
+          snapshot-at (ct/in-future {:days 7})
+          snapshot-id (insert-change file-id {:kind fchanges/snapshot-kind :label "version" :deleted-at trash-at})]
+      (th/db-update! :file {:deleted-at trash-at} {:id file-id})
+      (insert-file-data file-id snapshot-id {:type "snapshot" :created-at test-now})
+      (restore-file file-id)
+      (fsnap/delete! th/*system* {:file-id file-id :id snapshot-id :deleted-at snapshot-at})
       (t/is (= snapshot-at (:deleted-at (find-change snapshot-id))))
       (t/is (nil? (:deleted-at (find-file-data file-id snapshot-id)))))))
 
@@ -208,20 +283,20 @@
           file-id     (:id file)
           trash-at    (ct/in-future {:days 30})
           other-at    (ct/in-future {:days 7})
-          retained-id (insert-change file-id {:deleted-at trash-at})
-          legacy-id   (insert-change file-id {:deleted-at trash-at :revn 2})
-          distinct-id (insert-change file-id {:deleted-at other-at :revn 3})]
+          retained-id (insert-change file-id {:kind fchanges/revision-kind :deleted-at trash-at})
+          legacy-id   (insert-change file-id {:kind fchanges/revision-kind :deleted-at trash-at :revn 2})
+          distinct-id (insert-change file-id {:kind fchanges/revision-kind :deleted-at other-at :revn 3})]
       (th/db-update! :file {:deleted-at trash-at} {:id file-id})
       (insert-file-data file-id retained-id {:created-at test-now :deleted-at trash-at})
       (insert-file-data file-id distinct-id {:created-at test-now :deleted-at other-at})
       (restore-file file-id)
       (t/is (nil? (:deleted-at (find-change retained-id))))
-      (t/is (nil? (:deleted-at (find-file-data file-id retained-id))))
+      (t/is (= trash-at (:deleted-at (find-file-data file-id retained-id))))
       (t/is (nil? (:deleted-at (find-change legacy-id))))
       (t/is (= other-at (:deleted-at (find-change distinct-id))))
       (t/is (= other-at (:deleted-at (find-file-data file-id distinct-id)))))))
 
-(t/deftest new-revisions-are-not-dated-and-legacy-ones-expire
+(t/deftest cleanup-removes-legacy-revisions-but-keeps-new-revisions
   (binding [ct/*clock* (ct/fixed-clock test-now)]
     (let [[_ old-file]       (create-file 1)
           [v1-owner v1-file] (create-file 2)
@@ -234,8 +309,7 @@
       (t/is (= expires-at (:deleted-at (find-change expiring-id))))
       (t/is (nil? (find-file-data old-file-id expiring-id))
             "a legacy revision has no payload")
-      (binding [ct/*clock* (ct/fixed-clock (ct/plus expires-at revision-lifetime))]
-        (th/run-task! :file-history-gc))
+      (delete-ephemeral-revisions th/*pool*)
       (t/is (nil? (find-change expiring-id)))
       (doseq [[file id] [[v1-file v1-id] [v2-file v2-id]]]
         (let [row     (find-change id)
@@ -268,7 +342,6 @@
       (let [deadline   (:deleted-at (find-file file-id))
             storage-id (:storage-object-id (find-file-data file-id revision-id))]
         (th/db-update! :file-change {:deleted-at deadline} {:file-id file-id :id revision-id})
-        (th/db-update! :file-data {:deleted-at deadline} {:file-id file-id :id revision-id})
         (th/db-update! :storage-object {:deleted-at deadline} {:id storage-id})
         (t/is (= #{file-id} (request-restore profile file)))
         (t/is (nil? (:deleted-at (th/db-get :storage-object {:id storage-id}
@@ -279,39 +352,37 @@
         (t/is (= payload (get-revision-data restored)))))))
 
 (t/deftest a-restore-admitted-before-expiry-keeps-both-rows-during-gc
-  (binding [ct/*clock* (ct/fixed-clock test-now)]
-    (let [[profile file]   (create-file 1)
-          [_ control]      (create-file 2)
-          file-id          (:id file)
-          control-id       (:id control)
-          fragment-id      (uuid/next)
-          control-revision (insert-revision control-id (ct/in-past {:hours 2}))
-          revision-id      (save-file :update-file profile file)
-          payload          (blob/decode (:data (find-file-data file-id revision-id)))]
-      ;; An independently expired revision proves that history GC ran.
-      ;; A legacy-marked fragment must remain for the future fragment collector.
-      (insert-file-data control-id fragment-id {:type "fragment"
-                                                :created-at test-now
-                                                :deleted-at (ct/in-past {:hours 1})})
-      (request-delete profile file)
-      (let [deadline (:deleted-at (find-file file-id))]
-        (t/is (= #{file-id}
-                 (run-while-restore-holds-file-lock
-                  profile file deadline
-                  (fn []
-                    (th/run-task! :file-history-gc)
-                    (purge-file file-id)
-                    (t/is (some? (find-change revision-id)))
-                    (t/is (some? (find-file-data file-id revision-id)))
-                    (t/is (nil? (find-change control-revision))
-                          "the control revision is deleted in the same pass")
-                    (t/is (some? (find-file-data control-id fragment-id))))))))
-      (t/is (nil? (:deleted-at (find-file file-id))))
-      (let [restored (find-file-data file-id revision-id)]
-        (t/is (nil? (:deleted-at (find-change revision-id))))
-        (t/is (nil? (:deleted-at restored)))
-        (t/is (= payload (some-> restored :data blob/decode))))
-      (t/is (= 1 (:revn (bfc/get-file th/*system* file-id :realize? true)))))))
+  (let [[profile file]   (create-file 1)
+        [_ control]      (create-file 2)
+        file-id          (:id file)
+        control-id       (:id control)
+        fragment-id      (uuid/next)
+        control-revision (insert-revision control-id (ct/in-past {:hours 2}))
+        revision-id      (save-file :update-file profile file)
+        payload          (blob/decode (:data (find-file-data file-id revision-id)))
+        deadline         (ct/truncate (th/get-db-time) :millisecond)]
+    ;; Revision cleanup does not change a fragment's existing mark.
+    (insert-file-data control-id fragment-id {:type "fragment"
+                                              :created-at test-now
+                                              :deleted-at (ct/in-past {:hours 1})})
+    (th/db-update! :file {:deleted-at deadline} {:id file-id})
+    (delete-ephemeral-revisions th/*pool*)
+    (t/is (= #{file-id}
+             (run-while-restore-holds-file-lock
+              profile file deadline
+              (fn []
+                (t/is (= "retry" (:status (th/run-file-purge file-id))))
+                (t/is (some? (find-change revision-id)))
+                (t/is (some? (find-file-data file-id revision-id)))
+                (t/is (nil? (find-change control-revision))
+                      "the control revision is removed by the startup cleanup")
+                (t/is (some? (find-file-data control-id fragment-id)))))))
+    (t/is (nil? (:deleted-at (find-file file-id))))
+    (let [restored (find-file-data file-id revision-id)]
+      (t/is (nil? (:deleted-at (find-change revision-id))))
+      (t/is (nil? (:deleted-at restored)))
+      (t/is (= payload (some-> restored :data blob/decode))))
+    (t/is (= 1 (:revn (bfc/get-file th/*system* file-id :realize? true))))))
 
 (t/deftest legacy-trash-dates-do-not-let-gc-bypass-an-admitted-restore
   (binding [ct/*clock* (ct/fixed-clock test-now)]
@@ -326,18 +397,19 @@
                                                              :created-by "user"
                                                              :profile-id (:id profile)})]
       (t/is (seq fragments))
-      ;; Reproduce the old writer's dates without running a data migration.
+      ;; Start from old writer dates, then apply the upgrade's payload reset.
       (th/db-update! :file {:deleted-at trash-at} {:id file-id})
       (th/db-update! :file-data {:deleted-at trash-at} {:file-id file-id})
       (th/db-update! :file-change {:deleted-at trash-at} {:file-id file-id})
+      (reset-legacy-payload-marks th/*pool*)
       (binding [ct/*clock* (ct/fixed-clock (ct/minus trash-at (ct/duration {:millis 1})))]
-        (th/run-task! :file-history-gc))
+        (th/run-task! :file-snapshots-gc))
       (t/is (= #{file-id}
                (run-while-restore-holds-file-lock
                 profile file trash-at
-                #(th/run-task! :file-history-gc))))
+                #(th/run-task! :file-snapshots-gc))))
       (binding [ct/*clock* (ct/fixed-clock trash-at)]
-        (th/run-task! :file-history-gc))
+        (th/run-task! :purge-file-snapshot {:file-id file-id :snapshot-id (:id snapshot)}))
       (t/testing "the current document and the snapshot are still readable"
         (when (t/is (some? (find-file-data file-id file-id)))
           (t/is (= document (:data (bfc/get-file th/*system* file-id :realize? true)))))
@@ -361,12 +433,14 @@
           revision-id      (save-file :update-file profile file)
           purge-descendants purge-data/delete-descendants
           rows-deleted     (promise)
-          release          (promise)]
+          release          (promise)
+          deadline         (th/get-db-time)]
       (request-delete profile file)
-      (let [deadline (:deleted-at (find-file file-id))]
-        (th/db-update! :file-data {:deleted-at deadline} {:file-id file-id})
-        (th/db-update! :file-change {:deleted-at deadline} {:file-id file-id}))
-      (binding [ct/*clock* (ct/fixed-clock (:deleted-at (find-file file-id)))]
+      ;; Align the cutoff used by restore with a deadline already due in SQL.
+      (th/db-update! :file {:deleted-at deadline} {:id file-id})
+      (th/db-update! :file-data {:deleted-at deadline} {:file-id file-id})
+      (th/db-update! :file-change {:deleted-at deadline} {:file-id file-id})
+      (binding [ct/*clock* (ct/fixed-clock deadline)]
         (with-redefs-fn {#'purge-data/delete-descendants
                          (fn [cfg id]
                            (let [result (purge-descendants cfg id)]
@@ -375,7 +449,7 @@
                                (throw (ex-info "Timed out waiting for restore" {})))
                              result))}
           (fn []
-            (let [collecting (future (purge-file file-id))]
+            (let [collecting (future (th/run-file-purge file-id))]
               (try
                 (t/is (= true (deref rows-deleted 10000 ::timeout)))
                 ;; The atomic purge has not committed its descendant deletes.
@@ -390,17 +464,21 @@
                                                     :status "new"}))]
                   (t/is (nil? (:error out)))
                   (t/is (some? job))
-                  (let [result (th/execute-job th/*system* job)]
-                    (t/is (= "retry" (:status result)))
-                    (t/is (some? (find-file file-id)))))
+                  (t/is (= "retry" (:status (th/execute-job th/*system* job))))
+                  (t/is (some? (find-file file-id))))
                 (finally
                   (deliver release true)))
               (t/is (= {:deleted true} (:result (deref collecting 10000 ::timeout))))
-              (t/is (= #{} (request-restore profile file)))))))
+              (let [{:keys [id] :as job} (th/db-get :job {:name "restore-deleted-team-files"
+                                                         :status "retry"})]
+                (th/db-exec! ["UPDATE job SET scheduled_at = clock_timestamp() WHERE id = ?" id])
+                (let [result (th/execute-job th/*system* job)]
+                  (t/is (= "retry" (:status result)))
+                  (t/is (= :restore-scope-changed (get-in result [:error :code])))))))))
       (t/is (nil? (find-file file-id))))))
 
 (t/deftest permanent-delete-collects-an-offloaded-revision-and-its-file
-  (binding [ct/*clock* (ct/fixed-clock test-now)]
+  (binding [ct/*clock* (ct/fixed-clock (th/get-db-time))]
     (let [[profile file] (create-file 1)
           file-id        (:id file)
           revision-id    (save-file :update-file profile file)]
@@ -408,7 +486,8 @@
       (let [storage-id (:storage-object-id (find-file-data file-id revision-id))]
         (t/is (uuid? storage-id))
         (request-delete profile file)
-        (binding [ct/*clock* (ct/fixed-clock (ct/plus test-now (ct/duration {:days 1})))]
+        (t/is (ct/is-after? (:deleted-at (find-file file-id)) (ct/now)))
+        (binding [ct/*clock* (ct/fixed-clock (th/get-db-time))]
           (let [result (th/command! {::th/type :permanently-delete-team-files
                                      ::rpc/profile-id (:id profile)
                                      :team-id (:default-team-id profile)
@@ -422,7 +501,7 @@
             (t/is (some? (:deleted-at (find-file file-id))))
             (t/is (nil? (:deleted-at (find-change revision-id))))
             (t/is (nil? (:deleted-at (find-file-data file-id revision-id)))))
-          (t/is (= {:deleted true} (:result (purge-file file-id))))
+          (t/is (= {:deleted true} (:result (th/run-file-purge file-id))))
           (t/is (nil? (find-change revision-id)))
           (t/is (nil? (find-file-data file-id revision-id)))
           (t/is (nil? (find-file file-id)))
@@ -431,6 +510,49 @@
           (th/run-task! :storage-gc-touched {:skip-delay true})
           (t/is (some? (:deleted-at (th/db-get :storage-object {:id storage-id}
                                                {::db/remove-deleted false})))))))))
+
+(t/deftest restoring-a-file-leaves-every-child-alone
+  (binding [ct/*clock* (ct/fixed-clock test-now)]
+    (let [[_ file] (create-file 1)
+          file-id   (:id file)
+          old-at    (ct/in-past {:hours 2})
+          auto-at   (ct/in-future {:days 2})
+          trash-at  (ct/in-future {:days 7})
+
+          legacy-id (insert-revision file-id old-at)
+          legacy-at (:deleted-at (find-change legacy-id))
+
+          auto-id   (insert-change file-id {:kind       fchanges/snapshot-kind
+                                            :created-at old-at
+                                            :created-by "system"
+                                            :label      "automatic"
+                                            :deleted-at auto-at})
+          _         (insert-file-data file-id auto-id {:type "snapshot"
+                                                       :created-at old-at
+                                                       :deleted-at auto-at})
+
+          manual-id (insert-change file-id {:kind       fchanges/snapshot-kind
+                                            :created-at old-at
+                                            :created-by "user"
+                                            :revn       2})]
+
+      (th/db-update! :file {:deleted-at trash-at} {:id file-id})
+      (restore-file file-id)
+
+      (t/testing "the file is back"
+        (t/is (nil? (:deleted-at (find-file file-id)))))
+
+      (t/testing "a legacy revision keeps its schedule"
+        (t/is (= legacy-at (:deleted-at (find-change legacy-id)))))
+
+      (t/testing "an automatic snapshot keeps its retention"
+        (t/is (= auto-at (:deleted-at (find-change auto-id)))))
+
+      (t/testing "and so does its payload"
+        (t/is (= auto-at (:deleted-at (find-file-data file-id auto-id)))))
+
+      (t/testing "a manual version stays undated and follows the file"
+        (t/is (nil? (:deleted-at (find-change manual-id))))))))
 
 (t/deftest deleting-a-file-leaves-every-child-alone
   (binding [ct/*clock* (ct/fixed-clock test-now)]
@@ -442,7 +564,8 @@
           legacy-id (insert-revision file-id old-at)
           legacy-at (:deleted-at (find-change legacy-id))
 
-          auto-id   (insert-change file-id {:created-at old-at
+          auto-id   (insert-change file-id {:kind       fchanges/snapshot-kind
+                                            :created-at old-at
                                             :created-by "system"
                                             :label      "automatic"
                                             :deleted-at auto-at})
@@ -450,9 +573,9 @@
                                                        :created-at old-at
                                                        :deleted-at auto-at})
 
-          manual-id (insert-change file-id {:created-at old-at
+          manual-id (insert-change file-id {:kind       fchanges/snapshot-kind
+                                            :created-at old-at
                                             :created-by "user"
-                                            :label      "manual"
                                             :revn       2})
           _         (insert-file-data file-id manual-id {:type "snapshot"
                                                          :created-at old-at})
@@ -475,17 +598,14 @@
         (t/is (nil? (:deleted-at (find-file-data file-id main-id))))))))
 
 (t/deftest updating-a-snapshot-cannot-reach-a-revision
-  ;; The snapshot paths clear the deletion mark of the row they touch, which is
-  ;; only legitimate for durable history. They reach a row through
-  ;; `sql:snapshots`, which filters `label IS NOT NULL`, and a revision never
-  ;; carries one. This test pins that: the row has to keep the date it was born
-  ;; with, and the RPC has to reject the id. If a future change loosens that
-  ;; read filter, this goes red instead of the revision losing its date in
-  ;; silence.
+  ;; An otherwise visible row cannot be pinned or renamed as a snapshot
+  ;; just because it has a label.
   (binding [ct/*clock* (ct/fixed-clock test-now)]
     (let [[profile file] (create-file 1)
           file-id        (:id file)
-          revision-id    (insert-revision file-id (ct/in-past {:hours 2}))
+          revision-id    (insert-revision file-id test-now)
+          where          {:file-id file-id :id revision-id}
+          _              (th/db-update! :file-change {:label "Revision"} where)
           revision-at    (:deleted-at (find-change revision-id))
 
           out (th/command! {::th/type :update-file-snapshot
@@ -496,10 +616,21 @@
 
       (t/testing "the RPC rejects the id"
         (t/is (th/ex-info? (:error out)))
-        (t/is (= :not-found (:type (ex-data (:error out))))))
+        (t/is (th/ex-of-code? (:error out) :snapshot-not-found)))
 
       (t/testing "and the revision keeps the date it was born with"
-        (t/is (= revision-at (:deleted-at (find-change revision-id))))))))
+        (t/is (= revision-at (:deleted-at (find-change revision-id))))
+        (t/is (= "Revision" (:label (find-change revision-id))))))))
+
+(t/deftest deleting-a-snapshot-does-not-mark-a-revision
+  (let [[_ file] (create-file 1)
+        file-id  (:id file)
+        revision (insert-revision file-id (ct/now))
+        before   (:deleted-at (find-change revision))]
+    (fsnap/delete! th/*system* {:file-id file-id
+                                :id revision
+                                :deleted-at (ct/in-future "3h")})
+    (t/is (= before (:deleted-at (find-change revision))))))
 
 (t/deftest a-deleted-then-restored-file-does-not-leak-its-revisions
   ;; The lifecycle that leaked 358,517 rows in production: a file is edited, it
@@ -524,16 +655,17 @@
       (t/testing "restoring the file leaves it alone too"
         (t/is (= revision-at (:deleted-at (find-change revision-id)))))
 
-      (t/is (= {:processed 1} (th/run-task! :file-history-gc)))
+      (delete-ephemeral-revisions th/*pool*)
 
-      (t/testing "so the collector takes it"
+      (t/testing "so the startup cleanup removes it"
         (t/is (nil? (find-change revision-id)))))))
 
 (t/deftest file-restore-keeps-independently-deleted-snapshot-marked
   (binding [ct/*clock* (ct/fixed-clock test-now)]
     (let [[_ file] (create-file 1)
           file-id   (:id file)
-          version-id (insert-change file-id {:created-at test-now
+          version-id (insert-change file-id {:kind       fchanges/snapshot-kind
+                                             :created-at test-now
                                              :created-by "user"
                                              :label      "deleted version"})
           _          (insert-file-data file-id version-id {:type "snapshot"

@@ -102,6 +102,7 @@
    (let [locks (case mode
                  :share " FOR SHARE OF t, p, f NOWAIT"
                  :write-file " FOR NO KEY UPDATE OF f NOWAIT FOR SHARE OF t, p NOWAIT"
+                 :maintenance " FOR UPDATE OF f, t NOWAIT FOR SHARE OF p NOWAIT"
                  :save " FOR SHARE OF t NOWAIT"
                  :save-with-team-update " FOR NO KEY UPDATE OF t NOWAIT")]
      (lock-live-path conn (str sql:get-live-file-path " AND f.id = ?") locks file-id))))

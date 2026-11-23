@@ -70,6 +70,7 @@
                   (into #{}))]
     (t/is (= #{:app.loggers.audit.consumers.nexus/consumer
                :app.loggers.audit.consumers.admin-console/consumer
+               :app.loggers.audit.consumers.file-change/consumer
                :app.loggers.audit.consumers.telemetry/consumer}
              keys)
           (str "update this set and helpers/init-system's dissoc: " keys))))
@@ -85,10 +86,29 @@
 
 (t/deftest cron-skips-paused-collectors-and-keeps-storage-gc
   (let [jobs (into #{} (map :job) (main/worker-cron-entries))]
-    (t/is (not (contains? jobs :file-gc-scheduler)))
+    (t/is (contains? jobs :file-gc-scheduler))
+    (t/is (contains? jobs :file-snapshots-gc))
+    (t/is (not (contains? jobs :file-history-gc)))
+    (t/is (not (contains? jobs :file-gc)))
     (t/is (not (contains? jobs :objects-gc)))
     (t/is (contains? jobs :storage-gc-touched))
     (t/is (contains? jobs :storage-gc-deleted))))
+
+(t/deftest pending-storage-gc-is-scheduled-and-registered-under-the-same-name
+  (let [names #{:storage-gc-pending :storage-pending-gc}
+        jobs  (::jobs/defs main/system-config)]
+    (t/is (= [:storage-pending-gc]
+             (into [] (comp (map :job) (filter names)) (main/worker-cron-entries))))
+    (t/is (= #{:storage-pending-gc} (into #{} (filter names) (keys jobs))))))
+
+(t/deftest fragment-purge-scheduling-requires-pointer-maps
+  (let [job   :file-fragment-purge-scheduler
+        flags (disj cf/flags :feature-fdata-pointer-map)]
+    (t/is (contains? (::jobs/defs main/system-config) job))
+    (binding [cf/flags flags]
+      (t/is (not-any? #(= job (:job %)) (main/worker-cron-entries))))
+    (binding [cf/flags (conj flags :feature-fdata-pointer-map)]
+      (t/is (= 1 (count (filter #(= job (:job %)) (main/worker-cron-entries))))))))
 
 (t/deftest the-binfile-runner-is-wired
   (let [cfg (get main/worker-config [:app.main/binfile ::wrk/runner])]

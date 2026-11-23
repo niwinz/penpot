@@ -5,78 +5,49 @@
 ;; Copyright (c) KALEIDOS SUBSIDIARY SL
 
 (ns app.tasks.file-gc-scheduler
-  "Legacy file-gc scheduler, paused until the separate GC jobs are integrated."
   (:require
-   [app.common.logging :as l]
    [app.common.schema :as sm]
-   [app.common.time :as ct]
    [app.config :as cf]
    [app.db :as db]
+   [app.features.deletion-model :as deletion-model]
    [app.jobs :as jobs]
    [integrant.core :as ig]))
 
-(def ^:private
-  sql:get-candidates
-  "SELECT f.id,
-          f.revn,
-          f.modified_at
-     FROM file AS f
-    WHERE f.has_media_trimmed IS false
-      AND f.modified_at < ?
-      AND f.deleted_at IS NULL
-    ORDER BY f.modified_at DESC
-      FOR UPDATE OF f
-     SKIP LOCKED")
+(def ^:private sql:get-due-files
+  "SELECT pending.file_id, t.id AS team_id
+     FROM file_gc_pending AS pending
+     JOIN file AS f ON f.id = pending.file_id
+     JOIN project AS p ON p.id = f.project_id
+     JOIN team AS t ON t.id = p.team_id
+    WHERE pending.gc = 'fragments' AND pending.next_attempt_at <= now()
+      AND f.deleted_at IS NULL AND p.deleted_at IS NULL AND t.deleted_at IS NULL
+    ORDER BY pending.next_attempt_at, pending.file_id")
 
-(defn- schedule-files
-  [{:keys [::db/conn] :as cfg} threshold]
-  (let [total (reduce (fn [total {:keys [id modified-at revn]}]
-                        (let [params {:file-id id :revn revn}]
-                          (l/trc :hint "schedule"
-                                 :file-id (str id)
-                                 :revn revn
-                                 :modified-at (ct/format-inst modified-at))
-                          (jobs/submit cfg
-                                       {::jobs/name :file-gc
-                                        ::jobs/params params
-                                        ::jobs/priority 10
-                                        ::jobs/delay 10000})
-                          (jobs/heartbeat cfg)
-                          (inc total)))
-                      0
-                      (db/plan conn [sql:get-candidates threshold] {:fetch-size 10}))]
-    {:processed total}))
+(defn- schedule-fragment-checks
+  [cfg]
+  (reduce (fn [_ {:keys [file-id team-id]}]
+            (jobs/heartbeat cfg)
+            (when-not (deletion-model/profile-root-hidden-team? cfg team-id)
+              (jobs/submit cfg {::jobs/name :file-fragments-gc
+                                ::jobs/params {:file-id file-id}
+                                ::jobs/label (str file-id)
+                                ::jobs/skip-if-active true}))
+            nil)
+          nil
+          (db/plan cfg [sql:get-due-files] {:fetch-size 100})))
+
+(def ^:private schema:params [:map {:closed true}])
 
 (defmethod ig/assert-key ::job-def
-  [_ params]
-  (assert (db/pool? (::db/pool params)) "expected a valid database pool"))
-
-(defmethod ig/expand-key ::job-def
-  [k v]
-  {k (assoc v ::min-age (cf/get-file-clean-delay))})
-
-(def schema:file-gc-scheduler-params
-  "min-age: int millis or text over the job pipeline, duration object
-  in-process (repl runs)."
-  [:map
-   [:min-age {:optional true} [:or :int :string ::ct/duration]]])
+  [_ cfg]
+  (assert (db/pool? (::db/pool cfg)) "expected a valid database pool"))
 
 (defmethod ig/init-key ::job-def
-  [_ _]
+  [_ cfg]
   {::jobs/name      :file-gc-scheduler
-   ::jobs/schema    schema:file-gc-scheduler-params
-   ;; An already queued scheduler must not enqueue more file-gc jobs.
-   ::jobs/handler   (constantly nil)
-   ::jobs/decoder   (sm/decoder schema:file-gc-scheduler-params sm/json-transformer)
-   ::jobs/validator (sm/validator schema:file-gc-scheduler-params)})
-
-(defn execute-file-gc-scheduler
-  "Run the legacy scheduler: select the file gc candidates (media-trim pending
-  files before threshold) and schedule one file-gc job per file; no props
-  needed (min-age default from config; overridable for the repl runs)."
-  [cfg params]
-  (let [threshold (-> (ct/duration (or (:min-age params) (::min-age cfg)))
-                      (ct/in-past))]
-    (-> cfg
-        (assoc ::db/rollback (:rollback? params))
-        (db/tx-run! schedule-files threshold))))
+   ::jobs/schema    schema:params
+   ::jobs/handler   (fn [_ _]
+                      (when (contains? cf/flags :feature-fdata-pointer-map)
+                        (db/tx-run! cfg schedule-fragment-checks)))
+   ::jobs/decoder   (sm/decoder schema:params sm/json-transformer)
+   ::jobs/validator (sm/validator schema:params)})

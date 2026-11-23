@@ -72,6 +72,8 @@
     :backend-openapi-doc
     ;; Disable it to start the RPC without the worker.
     :backend-worker
+    ;; Enables automatic admission of jobs that index file payload references.
+    :file-data-refs-scheduler
     ;; Only for development
     :component-thumbnails
     ;; Enables CORS support for the RPC API. Requires an explicit
@@ -226,6 +228,7 @@
    :enable-backend-api-doc
    :enable-backend-openapi-doc
    :enable-backend-worker
+   :enable-file-data-refs-scheduler
    :enable-audit-log-gc
    :enable-secure-session-cookies
    :enable-email-verification

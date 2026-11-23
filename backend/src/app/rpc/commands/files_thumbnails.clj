@@ -431,7 +431,7 @@
           revn    (:revn params)
 
           result  (db/tx-run! cfg
-                              (fn [{:keys [::db/conn]}]
+                              (fn [{:keys [::db/conn] :as cfg}]
                                 (lifecycle/lock-live-file-path conn file-id)
                                 (files/check-edition-permissions! conn profile-id file-id)
                                 (let [thumb (db/get* conn :file-thumbnail
@@ -441,7 +441,8 @@
                                   (if (some? thumb)
                                     (do
                                       (when (not= (:id media) (:media-id thumb))
-                                        (sto/touch-object! storage (:media-id thumb)))
+                                        (sto/touch-object! (sto/resolve cfg ::db/reuse-conn true)
+                                                           (:media-id thumb)))
                                       (db/update! conn :file-thumbnail
                                                   {:media-id (:id media)
                                                    :deleted-at nil

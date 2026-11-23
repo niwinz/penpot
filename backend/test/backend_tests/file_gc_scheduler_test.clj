@@ -9,62 +9,45 @@
    [app.common.time :as ct]
    [app.config :as cf]
    [app.jobs :as jobs]
-   [app.tasks.file-gc-scheduler :as fgc.scheduler]
    [backend-tests.helpers :as th]
    [clojure.test :as t]))
 
 (t/use-fixtures :once th/state-init)
 (t/use-fixtures :each th/database-reset)
 
-(t/deftest min-age-validation
-  (let [cfg th/*system*]
-    (t/testing "int millis, text and absence validate"
-      (t/is (uuid? (jobs/submit cfg {::jobs/name   :file-gc-scheduler
-                                     ::jobs/params {:min-age 3600000}})))
-      (t/is (uuid? (jobs/submit cfg {::jobs/name   :file-gc-scheduler
-                                     ::jobs/params {:min-age "1h"}})))
-      (t/is (uuid? (jobs/submit cfg {::jobs/name   :file-gc-scheduler
-                                     ::jobs/params {}}))))
-    (t/testing "garbage fails at submit instead of burning retries"
-      (t/is (thrown-with-msg? Exception #"check error"
-                              (jobs/submit cfg {::jobs/name   :file-gc-scheduler
-                                                ::jobs/params {:min-age {:bogus true}}}))))))
+(defn- create-file
+  [i profile]
+  (:id (th/create-file* i {:profile-id (:id profile)
+                           :project-id (:default-project-id profile)})))
 
-(t/deftest scheduler-submits-one-job-per-eligible-file
-  (let [profile (th/create-profile* 1)]
-    (doseq [i [1 2 3]]
-      (let [file (th/create-file* i {:profile-id (:id profile)
-                                     :project-id (:default-project-id profile)})]
-        ;; Make the files deterministically eligible: pending trim and
-        ;; modified long enough ago.
-        (th/db-update! :file {:has-media-trimmed false
-                              :modified-at (ct/in-past "2h")}
-                       {:id (:id file)})))
-    (let [result (fgc.scheduler/execute-file-gc-scheduler th/*system* {:min-age "1h"})]
-      (t/is (= 3 (:processed result)))
-      (t/is (= 3 (count (th/db-query :job {:name "file-gc"})))))))
-
-(t/deftest queued-scheduler-does-not-submit-file-gc-jobs-while-paused
+(t/deftest the-scheduler-admits-only-due-checks-and-retries-terminal-jobs
   (let [profile (th/create-profile* 1)
-        file    (th/create-file* 1 {:profile-id (:id profile)
-                                    :project-id (:default-project-id profile)})]
-    (th/db-update! :file {:has-media-trimmed false
-                          :modified-at (ct/in-past "2h")}
-                   {:id (:id file)})
-    (jobs/submit th/*system* {::jobs/name :file-gc-scheduler
-                              ::jobs/params {:min-age "1h"}})
-    (th/run-pending-jobs)
-    (t/is (empty? (th/db-query :job {:name "file-gc"})))))
-
-(t/deftest queued-file-gc-does-not-touch-the-file-or-schedule-offload-while-paused
-  (let [profile (th/create-profile* 1)
-        file    (th/create-file* 1 {:profile-id (:id profile)
-                                    :project-id (:default-project-id profile)})
-        file-id (:id file)]
-    (th/db-update! :file {:has-media-trimmed false} {:id file-id})
-    (jobs/submit th/*system* {::jobs/name :file-gc
-                              ::jobs/params {:file-id file-id :revn (:revn file)}})
-    (binding [cf/flags (conj cf/flags :tiered-file-data-storage)]
-      (th/run-pending-jobs))
-    (t/is (false? (:has-media-trimmed (th/db-get :file {:id file-id}))))
-    (t/is (empty? (th/db-query :job {:name "offload-file-data"})))))
+        due     (create-file 1 profile)
+        future  (create-file 2 profile)
+        trashed (create-file 3 profile)
+        _       (create-file 4 profile)
+        past    (ct/in-past "1h")]
+    (th/db-update! :file {:deleted-at past} {:id trashed})
+    (th/db-insert! :file-gc-pending {:file-id due :gc "fragments" :next-attempt-at past})
+    (th/db-insert! :file-gc-pending {:file-id future :gc "fragments" :next-attempt-at (ct/in-future "1h")})
+    (th/db-insert! :file-gc-pending {:file-id trashed :gc "fragments" :next-attempt-at past})
+    (th/db-insert! :file-gc-pending {:file-id future :gc "other" :next-attempt-at past})
+    (binding [cf/flags (disj cf/flags :feature-fdata-pointer-map)]
+      (th/run-task! :file-gc-scheduler)
+      (t/is (empty? (th/db-exec! ["SELECT id FROM job"]))))
+    (binding [cf/flags (conj cf/flags :feature-fdata-pointer-map)]
+      (th/run-task! :file-gc-scheduler {})
+      (th/run-task! :file-gc-scheduler {})
+      (let [[row :as queued] (th/db-exec! ["SELECT * FROM job"])]
+        (t/is (= 1 (count queued)))
+        (t/is (= "file-fragments-gc" (:name row)))
+        (t/is (= {:file-id (str due)} (:params (jobs/get-job th/*system* (:id row)))))
+        (t/is (:exclusive row))
+        (th/db-update! :job {:status "aborted"} {:id (:id row)}))
+      (th/run-task! :file-gc-scheduler {})
+      (t/is (= #{"new" "aborted"} (into #{} (map :status) (th/db-exec! ["SELECT status FROM job"]))))
+      (th/db-update! :file {:deleted-at nil} {:id trashed})
+      (th/run-task! :file-gc-scheduler {})
+      (t/is (= #{(str due) (str trashed)}
+               (into #{} (map :label) (th/db-query :job {:status "new"}))))
+      (t/is (= 4 (count (th/db-exec! ["SELECT file_id FROM file_gc_pending"])))))))
