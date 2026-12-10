@@ -102,7 +102,7 @@
                                                 (assoc save :name "create-file-snapshot" :props (db/tjson {}))
                                                 snapshot
                                                 save])))))
-    (t/is (= [{:file-id (str file-id)}] (pending "index-file-change-refs-scheduler")))))
+    (t/is (= [{:file-id (str file-id)}] (pending "index-file-refs")))))
 
 (t/deftest repeated-mixed-events-share-pending-jobs-for-each-affected-file
   (let [saved-id    (uuid/next)
@@ -115,20 +115,20 @@
     (binding [cf/flags #{:feature-fdata-pointer-map}]
       (process th/*system* rows)
       (process th/*system* rows))
-    (t/is (= 2 (count (pending "index-file-change-refs-scheduler"))))
+    (t/is (= 2 (count (pending "index-file-refs"))))
     (t/is (= 2 (count (pending "file-fragments-gc"))))))
 
-(t/deftest events-for-the-same-file-share-one-pending-index-scheduler
+(t/deftest events-for-the-same-file-share-one-pending-index-file-refs-job
   (let [file-id (uuid/next)]
     (binding [cf/flags (disj cf/flags :feature-fdata-pointer-map)]
       (insert-event "update-file" "backend" "app"
                     {:id file-id :outcome "partial"})
       (insert-event "create-file-snapshot" "backend" "app" {:file-id file-id})
       (consumers/run-pass th/*system* consumer/consumer)
-      (t/is (= [{:file-id (str file-id)}] (pending "index-file-change-refs-scheduler")))
+      (t/is (= [{:file-id (str file-id)}] (pending "index-file-refs")))
       (insert-event "create-file-snapshot" "backend" "app" {:file-id file-id})
       (consumers/run-pass th/*system* consumer/consumer)
-      (t/is (= [{:file-id (str file-id)}] (pending "index-file-change-refs-scheduler")))
+      (t/is (= [{:file-id (str file-id)}] (pending "index-file-refs")))
       (t/is (empty? (pending "file-fragments-gc")))
       (t/is (pos? (:seq (th/db-exec-one!
                          ["SELECT seq FROM audit_log_consumer_cursor WHERE consumer = 5"])))))))
@@ -137,14 +137,14 @@
   (let [file-id (uuid/next)]
     (insert-event "create-file-snapshot" "backend" "app" {:file-id file-id})
     (consumers/run-pass th/*system* consumer/consumer)
-    (let [{:keys [id scheduled-at]} (th/db-get :job {:name "index-file-change-refs-scheduler"})]
+    (let [{:keys [id scheduled-at]} (th/db-get :job {:name "index-file-refs"})]
       (th/db-update! :job {:status "scheduled"} {:id id})
       (t/is (= 1 (jobs/claim th/*system* id scheduled-at)))
       ;; The running job may already have checked the last page.
       (insert-event "create-file-snapshot" "backend" "app" {:file-id file-id})
       (consumers/run-pass th/*system* consumer/consumer)
       (t/is (= #{"running" "new"}
-               (into #{} (map :status) (th/db-query :job {:name "index-file-change-refs-scheduler"})))))))
+               (into #{} (map :status) (th/db-query :job {:name "index-file-refs"})))))))
 
 (t/deftest existing-rpc-events-index-history-without-external-destinations
   (th/with-audit-config #{:auto-file-snapshot} [audit/submit submit-audit]
@@ -166,28 +166,39 @@
           snapshot   (th/command! {::th/type :create-file-snapshot
                                    ::rpc/profile-id profile-id
                                    :file-id file-id
-                                   :label "manual"})]
+                                   :label "manual"})
+          save-props (mapv (comp db/decode-transit-pgobject :props)
+                           (th/db-query :audit-log {:name "update-file"}))]
       (t/is (th/success? save))
       (t/is (th/success? snapshot))
-      (t/is (= [file-id]
-               (mapv (comp :id db/decode-transit-pgobject :props)
-                     (th/db-query :audit-log {:name "update-file"}))))
+      (t/is (= [file-id] (mapv :id save-props)))
       (t/is (= [file-id]
                (mapv (comp :file-id db/decode-transit-pgobject :props)
                      (th/db-query :audit-log {:name "create-file-snapshot"}))))
       (th/db-insert! :file-change {:file-id file-id :id older-id :revn 0
                                    :kind fchanges/revision-kind})
-      (let [changes (th/db-query :file-change {:file-id file-id} {::db/remove-deleted false})]
-        (t/is (= 4 (count changes)))
+      (let [history      (th/db-query :file-change {:file-id file-id} {::db/remove-deleted false})
+            snapshots    (filterv #(= fchanges/snapshot-kind (:kind %)) history)
+            revision-id  (:file-change-id (first save-props))
+            eligible-ids (conj (into #{} (map :id) snapshots) revision-id)]
+        (t/is (= {"system" 1 "user" 1} (frequencies (map :created-by snapshots))))
+        (t/is (= #{older-id revision-id}
+                 (into #{} (comp (filter #(= fchanges/revision-kind (:kind %))) (map :id)) history)))
         (t/is (empty? (th/db-query :audit-log {:name "file-change-created"})))
         (consumers/run-pass th/*system* consumer/consumer)
-        (let [scans (pending "index-file-change-refs-scheduler")]
-          (t/is (= [{:file-id (str file-id)}] scans))
+        (let [[scan :as scans] (th/db-query :job {:name "index-file-refs"})
+              params           (db/decode-json-pgobject (:params scan))]
+          (t/is (= 1 (count scans)))
+          (t/is (= (str file-id) (:label scan)))
+          (t/is (= {:file-id (str file-id)} params))
           (t/is (empty? (pending "index-file-change-refs")))
-          (th/run-task! :index-file-change-refs-scheduler (first scans)))
-        (doseq [params (pending "index-file-change-refs")]
-          (th/run-task! :index-file-change-refs params))
-        (t/is (= (into #{} (map :id) changes)
+          (t/is (= {:file-id file-id :scheduled 3} (th/run-task! :index-file-refs params))))
+        (let [jobs (pending "index-file-change-refs")]
+          (t/is (= (frequencies (map #(hash-map :file-id (str file-id) :change-id (str %)) eligible-ids))
+                   (frequencies jobs)))
+          (doseq [params jobs]
+            (t/is (true? (:indexed (th/run-task! :index-file-change-refs params))))))
+        (t/is (= eligible-ids
                  (into #{} (map :file-change-id) (th/db-query :file-change-refs {:file-id file-id}))))
         (t/is (empty? (pending "file-fragments-gc")))))))
 
@@ -213,7 +224,7 @@
       (t/is (= #{(str file-id) (str snapshot)}
                (into #{} (map :file-id) (pending "file-fragments-gc"))))
       (t/is (= #{(str file-id) (str snapshot)}
-               (into #{} (map :file-id) (pending "index-file-change-refs-scheduler")))))))
+               (into #{} (map :file-id) (pending "index-file-refs")))))))
 
 (t/deftest saves-refresh-pending-gc-from-the-enqueue-time
   (let [now     (ct/inst "2026-11-24T12:00:00Z")
@@ -283,12 +294,12 @@
                                 (throw (ex-info "abort consumer chunk" {})))]
       (t/is (thrown-with-msg? Exception #"abort consumer chunk"
                               (consumers/run-pass th/*system* consumer/consumer))))
-    (t/is (empty? (pending "index-file-change-refs-scheduler")))
+    (t/is (empty? (pending "index-file-refs")))
     (t/is (= 0 (:seq (th/db-exec-one!
                       ["SELECT seq FROM audit_log_consumer_cursor WHERE consumer = 5"]))))
     (consumers/run-pass th/*system* consumer/consumer)
     (t/is (= [{:file-id (str file-id)}]
-             (pending "index-file-change-refs-scheduler")))))
+             (pending "index-file-refs")))))
 
 (t/deftest pending-check-job-and-cursor-roll-back-together
   (binding [cf/flags (conj cf/flags :feature-fdata-pointer-map)

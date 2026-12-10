@@ -67,8 +67,8 @@
                  (blob/encode {:components (th/fragment-pointer file-id fragment-id)})
                  file-id file-id]))
 
-(defn- insert-snapshot
-  [cfg {:keys [id revn]} snapshot-id fragment-id]
+(defn- insert-snapshot-with-data
+  [cfg {:keys [id revn]} snapshot-id data]
   (db/exec-one! cfg ["SELECT id FROM file WHERE id = ? FOR UPDATE" id])
   (db/insert! cfg :file-change {:id snapshot-id :file-id id
                                 :kind fchanges/snapshot-kind
@@ -76,7 +76,11 @@
                                 :deleted-at (ct/in-future "24h")})
   (db/insert! cfg :file-data {:file-id id :id snapshot-id
                               :type "snapshot" :backend "db"
-                              :data (blob/encode {:components (th/fragment-pointer id fragment-id)})}))
+                              :data (blob/encode data)}))
+
+(defn- insert-snapshot
+  [cfg {:keys [id] :as file} snapshot-id fragment-id]
+  (insert-snapshot-with-data cfg file snapshot-id {:components (th/fragment-pointer id fragment-id)}))
 
 (defn- run-gc
   [file-id]
@@ -428,7 +432,7 @@
                (:result (finish-queued-job (get-pending-fragment-gc)))))
       (t/is (not (marked? id orphan)))
       (t/is (empty? (th/db-query :job {:name "file-fragments-gc" :status "new"})))
-      (finish-queued-job (first (get-jobs "index-file-change-refs-scheduler")))
+      (finish-queued-job (first (get-jobs "index-file-refs")))
       (finish-queued-job (first (get-jobs "index-file-change-refs")))
       (binding [ct/*clock* (ct/fixed-clock (:next-attempt-at (get-pending id)))]
         (t/is (= {:scheduled 1} (reconcile)))
@@ -457,7 +461,7 @@
       (t/is (some? (get-pending id)))
       (when-let [next (get-pending-fragment-gc)]
         (t/is (= (ct/in-future "1m") (:scheduled-at next)))
-        (finish-queued-job (first (get-jobs "index-file-change-refs-scheduler")))
+        (finish-queued-job (first (get-jobs "index-file-refs")))
         (finish-queued-job (first (get-jobs "index-file-change-refs")))
         (binding [ct/*clock* (ct/fixed-clock (:scheduled-at next))]
           (t/is (= :complete (get-in (finish-queued-job next) [:result :status])))))
@@ -559,7 +563,7 @@
 (t/deftest missing-refs-reschedule-fragment-gc-until-coverage-is-complete
   (binding [cf/flags (conj cf/flags :feature-fdata-pointer-map)
             ct/*clock* (ct/fixed-clock (ct/inst "2026-12-03T12:00:00Z"))]
-    (let [{:keys [id] :as file} (fixture-file)
+    (let [{:keys [id revn] :as file} (fixture-file)
           main-refs   (mapv :id (th/db-query :file-data {:file-id id :type "fragment"}))
           orphan      (fragment id)
           history-ref (fragment id)
@@ -570,6 +574,8 @@
                        ::jobs/dedupe true}]
       (t/is (seq main-refs))
       (db/tx-run! th/*system* insert-snapshot file snapshot-id history-ref)
+      (th/db-insert! :file-change {:file-id id :id (uuid/next) :kind fchanges/revision-kind
+                                   :revn revn :deleted-at (ct/in-future "1h")})
       (jobs/submit th/*system* submit)
 
       (let [initial   (get-pending-fragment-gc)
@@ -594,11 +600,14 @@
                               initial
                               (range (+ 2 (:max-retries initial))))]
         (binding [ct/*clock* (ct/fixed-clock (ct/minus (:scheduled-at successor) (ct/duration "30s")))]
-          (t/is (= 1 (count (get-jobs "index-file-change-refs-scheduler"))))
-          (t/is (empty? (get-jobs "index-file-change-refs")))
-          (t/is (= {:file-id id :scheduled 1}
-                   (-> (get-jobs "index-file-change-refs-scheduler") first finish-queued-job :result)))
-          (let [[index-job] (get-jobs "index-file-change-refs")]
+          (let [[scan :as scans] (get-jobs "index-file-refs")]
+            (t/is (= 1 (count scans)))
+            (t/is (= (str id) (:label scan)))
+            (t/is (= {:file-id (str id)} (db/decode-json-pgobject (:params scan))))
+            (t/is (empty? (get-jobs "index-file-change-refs")))
+            (t/is (= {:file-id id :scheduled 1} (:result (finish-queued-job scan)))))
+          (let [[index-job :as jobs] (get-jobs "index-file-change-refs")]
+            (t/is (= 1 (count jobs)))
             (t/is (= {:file-id id :change-id snapshot-id :indexed true}
                      (:result (finish-queued-job index-job)))))
           (t/is (empty? (refs/get-missing-change-ids th/*system* id 1)))
@@ -611,6 +620,89 @@
       (t/is (marked? id orphan))
       (t/is (not-any? #(marked? id %) main-refs))
       (t/is (not (marked? id history-ref))))))
+
+(t/deftest fragment-gc-resumes-after-indexing-a-snapshot-with-a-missing-fragment
+  (binding [cf/flags (conj cf/flags :feature-fdata-pointer-map)]
+    (let [{:keys [id] :as file} (fixture-file)
+          orphan         (fragment id)
+          history-ref    (fragment id)
+          missing-ref    (uuid/next)
+          page-id        (uuid/next)
+          snapshot-id    (uuid/next)
+          index-key      {:file-id id :file-change-id snapshot-id}
+          data           {:components (th/fragment-pointer id history-ref)
+                          :pages-index {page-id (th/fragment-pointer id missing-ref page-id)}}
+          get-marked-ids (fn []
+                           (mapv :id (th/db-exec! ["SELECT id FROM file_data
+                                                    WHERE file_id = ? AND type = 'fragment' AND deleted_at IS NOT NULL"
+                                                   id])))]
+      (db/tx-run! th/*system* insert-snapshot-with-data file snapshot-id data)
+      (t/is (nil? (th/db-get :file-data {:file-id id :id missing-ref} {::db/remove-deleted false})))
+      (t/is (nil? (th/db-get :file-change-refs index-key)))
+      (t/is (= {:status :waiting-for-index :file-id id :marked 0} (run-gc id)))
+      (t/is (= [] (get-marked-ids)))
+
+      (t/is (= {:file-id id :change-id snapshot-id :indexed true}
+               (th/run-task! :index-file-change-refs {:file-id id :change-id snapshot-id})))
+      (let [{:keys [fragment-ids media-ids]} (th/db-get :file-change-refs index-key)]
+        (t/is (= (sort [history-ref missing-ref]) (some-> fragment-ids db/pgarray->vector sort)))
+        (t/is (= [] (some-> media-ids db/pgarray->vector))))
+
+      (t/is (= {:status :complete :file-id id :marked 1} (run-gc id)))
+      (t/is (= [orphan] (get-marked-ids)))
+      (t/is (some? (th/db-get :file-data {:file-id id :id history-ref :type "fragment"}))))))
+
+(t/deftest fragment-gc-waits-when-only-a-canonical-revision-is-uncovered
+  (binding [cf/flags (conj cf/flags :feature-fdata-pointer-map)
+            ct/*clock* (ct/fixed-clock (ct/inst "2026-12-03T12:00:00Z"))]
+    (let [{:keys [id revn] :as file} (fixture-file)
+          main-refs    (mapv :id (th/db-query :file-data {:file-id id :type "fragment"}))
+          orphan       (fragment id)
+          history-ref  (fragment id)
+          snapshot-id  (uuid/next)
+          revision-id  (uuid/next)
+          media-id     (uuid/next)
+          redo         [{:type :add-media :object {:id media-id}}]
+          covered-ids  (conj main-refs history-ref)
+          revision-key {:file-id id :id revision-id}
+          index-key    {:file-id id :file-change-id revision-id}]
+      (t/is (seq main-refs))
+      (db/tx-run! th/*system* insert-snapshot file snapshot-id history-ref)
+      (t/is (= {:file-id id :change-id snapshot-id :indexed true}
+               (th/run-task! :index-file-change-refs {:file-id id :change-id snapshot-id})))
+      (th/db-insert! :file-change (assoc revision-key :kind fchanges/revision-kind :revn revn))
+      (th/db-insert! :file-data (assoc revision-key
+                                       :type "revision"
+                                       :backend "db"
+                                       :data (blob/encode {:commits [{:redo-changes redo}]})))
+      (t/is (= [revision-id] (refs/get-missing-change-ids th/*system* id 10)))
+      (t/is (nil? (th/db-get :file-change-refs index-key)))
+
+      (jobs/submit th/*system* {::jobs/name :file-fragments-gc
+                                ::jobs/params {:file-id id}
+                                ::jobs/label (str id)
+                                ::jobs/dedupe true})
+      (t/is (= {:status :waiting-for-index :file-id id :marked 0}
+               (:result (finish-queued-job (get-pending-fragment-gc)))))
+      (t/is (not-any? #(marked? id %) (conj covered-ids orphan)))
+
+      (let [[scan :as scans] (get-jobs "index-file-refs")]
+        (t/is (= 1 (count scans)))
+        (t/is (= {:file-id id :scheduled 1} (:result (finish-queued-job scan)))))
+      (let [[index-job :as jobs] (get-jobs "index-file-change-refs")]
+        (t/is (= 1 (count jobs)))
+        (t/is (= {:file-id id :change-id revision-id :indexed true}
+                 (:result (finish-queued-job index-job)))))
+      (let [{:keys [fragment-ids media-ids]} (th/db-get :file-change-refs index-key)]
+        (t/is (= [] (db/pgarray->vector fragment-ids)))
+        (t/is (= [media-id] (db/pgarray->vector media-ids))))
+
+      (let [successor (get-pending-fragment-gc)]
+        (binding [ct/*clock* (ct/fixed-clock (:scheduled-at successor))]
+          (t/is (= {:status :complete :file-id id :marked 1}
+                   (:result (finish-queued-job successor))))))
+      (t/is (marked? id orphan))
+      (t/is (not-any? #(marked? id %) covered-ids)))))
 
 (t/deftest waiting-for-index-keeps-the-deadline-of-pending-fragment-gc
   (binding [cf/flags (conj cf/flags :feature-fdata-pointer-map)

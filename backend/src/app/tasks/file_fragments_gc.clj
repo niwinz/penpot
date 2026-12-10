@@ -267,7 +267,7 @@
 
         (= :waiting-for-index status)
         (do
-          (jobs/submit cfg {::jobs/name :index-file-change-refs-scheduler
+          (jobs/submit cfg {::jobs/name :index-file-refs
                             ::jobs/params {:file-id file-id}
                             ::jobs/label (str file-id)
                             ::jobs/dedupe true})

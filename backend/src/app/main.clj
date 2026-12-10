@@ -693,7 +693,7 @@
     :file-fragments-gc     (ig/ref :app.tasks.file-fragments-gc/job-def)
     :reconcile-file-fragments-gc (ig/ref ::fragments-reconcile/job-def)
     :index-file-change-refs (ig/ref :app.tasks.index-file-change-refs/job-def)
-    :index-file-change-refs-scheduler (ig/ref :app.tasks.index-file-change-refs-scheduler/job-def)
+    :index-file-refs       (ig/ref :app.tasks.index-file-refs/job-def)
     :offload-file-data     (ig/ref :app.tasks.offload-file-data/job-def)
     :objects-gc            (ig/ref :app.tasks.objects-gc/job-def)
     :export-binfile        (ig/ref :app.tasks.export-binfile/job-def)
@@ -811,7 +811,7 @@
    {::db/pool     (ig/ref ::db/pool)
     ::sto/storage (ig/ref ::sto/storage)}
 
-   :app.tasks.index-file-change-refs-scheduler/job-def
+   :app.tasks.index-file-refs/job-def
    {::db/pool     (ig/ref ::db/pool)
     ::mtx/metrics (ig/ref ::mtx/metrics)}
 

@@ -1,11 +1,13 @@
--- The presence of a row means fragment references were calculated. An
+-- The presence of a row means both types of reference were calculated. An
 -- empty array is a result, not a placeholder. Do not backfill here.
 CREATE TABLE file_change_refs (
   file_id        uuid NOT NULL,
   file_change_id uuid NOT NULL,
   fragment_ids   uuid[] NOT NULL,
+  media_ids      uuid[] NOT NULL,
   PRIMARY KEY (file_id, file_change_id),
   CHECK (array_position(fragment_ids, NULL) IS NULL),
+  CHECK (array_position(media_ids, NULL) IS NULL),
   -- Derived rows have no lifecycle of their own. Even an older objects-gc
   -- worker that deletes a file_change row must remove its index entry.
   FOREIGN KEY (file_id, file_change_id)

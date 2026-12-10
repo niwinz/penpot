@@ -23,6 +23,7 @@
    [app.config :as cf]
    [app.db :as db]
    [app.features.fdata :as fdata]
+   [app.features.file-change-refs :as refs]
    [app.features.file-changes :as fchanges]
    [app.features.file-snapshots :as fsnap]
    [app.http :as http]
@@ -205,6 +206,33 @@
 (defn- image-fills
   [image]
   [{:fill-opacity 1 :fill-image (select-keys image [:id :width :height :mtype])}])
+
+(t/deftest indexes-media-from-intermediate-fill-operations
+  (with-full-repair-flags
+    (fn []
+      (let [{:keys [file-id page-id shape-b revn] :as ctx} (setup-file)
+            image     (create-image file-id)
+            redo      [{:type :mod-obj
+                        :id shape-b
+                        :page-id page-id
+                        :operations [{:type :set :attr :fills :val (image-fills (assoc image :id "not-a-uuid"))}
+                                     {:type :set :attr :fills :val (image-fills image)}
+                                     {:type :set :attr :fills :val []}]}]
+            out       (update-file-v2 ctx revn [(th/editor-commit redo revn)])
+            result    (:result out)
+            change-id (:id (first (:written result)))
+            row       (th/db-get :file-change {:file-id file-id :id change-id})]
+        (t/is (th/success? out))
+        (t/is (nil? (:rejected result)))
+        (t/is (= [{:id change-id :revn (inc revn) :kind :edit}] (:written result)))
+        (t/is (= redo (flatten-payload (get-payload row))))
+        (t/is (= [] (get-in (stored-file file-id) [:data :pages-index page-id :objects shape-b :fills])))
+
+        (t/is (= {:file-id file-id :change-id change-id :indexed true}
+                 (th/run-task! :index-file-change-refs {:file-id file-id :change-id change-id})))
+        (let [indexed (th/db-get :file-change-refs {:file-id file-id :file-change-id change-id})]
+          (t/is (= [] (db/pgarray->vector (:fragment-ids indexed))))
+          (t/is (= [(:id image)] (db/pgarray->vector (:media-ids indexed)))))))))
 
 (t/deftest opt-in-repair-stores-two-replayable-revisions
   (with-full-repair-flags
@@ -661,6 +689,10 @@
                   (reduce cpc/process-changes (:data (fdata/realize-objects th/*system* broken))
                           (map flatten-payload payloads))))
          (t/is (= 1 (count refs)))
+         (t/is (true? (db/tx-run! th/*system* refs/index-change file-id (:id repair-row))))
+         (t/is (true? (db/tx-run! th/*system* refs/index-change file-id (:id edit-row))))
+         (let [indexed (th/db-get :file-change-refs {:file-id file-id :file-change-id (:id edit-row)})]
+           (t/is (= #{(:id image) linked-id} (set (db/pgarray->vector (:media-ids indexed))))))
          (t/is (not= (:id image) linked-id))
          (t/is (= (:id image) (fill-id broken copy) (fill-id broken main)))
          (t/is (= linked-id (fill-id recovered shape-b) (fill-id recovered copy) (fill-id recovered main)))

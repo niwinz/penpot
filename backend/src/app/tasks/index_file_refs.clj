@@ -4,7 +4,7 @@
 ;;
 ;; Copyright (c) KALEIDOS SUBSIDIARY SL
 
-(ns app.tasks.index-file-change-refs-scheduler
+(ns app.tasks.index-file-refs
   (:require
    [app.common.schema :as sm]
    [app.db :as db]
@@ -14,7 +14,7 @@
    [integrant.core :as ig]))
 
 (defn execute
-  "Scan uncovered changes and count newly queued jobs."
+  "Scan uncovered snapshots and canonical revisions and count newly queued jobs."
   [cfg {:keys [file-id]}]
   (db/tx-run!
    cfg
@@ -47,7 +47,7 @@
 (defmethod ig/init-key ::job-def
   [_ cfg]
   (assert (valid-config? cfg) "expected a database pool and metrics")
-  {::jobs/name          :index-file-change-refs-scheduler
+  {::jobs/name          :index-file-refs
    ::jobs/schema        schema:params
    ::jobs/handler       (fn [_context params]
                           (execute cfg params))

@@ -16,6 +16,7 @@
    [app.jobs :as jobs]
    [app.util.blob :as blob]
    [app.worker :as wrk]
+   [app.worker.runner :as runner]
    [backend-tests.helpers :as th]
    [clojure.test :as t])
   (:import
@@ -30,9 +31,9 @@
     (:id (th/create-file* 1 {:profile-id (:id profile)
                              :project-id (:default-project-id profile)}))))
 
-(defn- run-scheduler
+(defn- run-file-index
   [file-id]
-  (th/run-task! :index-file-change-refs-scheduler {:file-id file-id}))
+  (th/run-task! :index-file-refs {:file-id file-id}))
 
 (defn- run-index
   [file-id change-id]
@@ -41,6 +42,31 @@
 (defn- index-jobs
   []
   (th/db-query :job {:name "index-file-change-refs"}))
+
+(defn- finish-queued-job
+  [{:keys [id queue tenant] :as job}]
+  (let [cfg                         (assoc th/*system*
+                                           ::runner/id "file-change-refs-test"
+                                           ::runner/queue queue
+                                           ::wrk/tenant tenant)
+        {:keys [status result error]} (#'runner/execute-job cfg job)]
+    (when-not (= "completed" status)
+      (throw (ex-info "queued job did not complete" {:id id :status status} error)))
+    (t/is (= 1 (jobs/complete cfg :job-id id :result result)))
+    (jobs/get-job cfg id)))
+
+(defn- insert-snapshot
+  [file-id id revn payload]
+  (th/db-insert! :file-change {:file-id file-id :id id :kind fchanges/snapshot-kind
+                               :revn revn :label "snapshot"})
+  (th/db-insert! :file-data {:file-id file-id :id id :type "snapshot" :backend "db"
+                             :data payload}))
+
+(defn- insert-revision
+  [file-id id revn redo]
+  (th/db-insert! :file-change {:file-id file-id :id id :kind fchanges/revision-kind :revn revn})
+  (th/db-insert! :file-data {:file-id file-id :id id :type "revision" :backend "db"
+                             :data (blob/encode {:commits [{:redo-changes redo}]})}))
 
 (defn- missing-change-ids
   [file-id]
@@ -54,29 +80,77 @@
     (t/is (= :data-validation (:code (ex-data failure))))
     (t/is (empty? (index-jobs)))))
 
+(t/deftest queued-jobs-index-both-arrays-for-only-eligible-changes
+  (let [file-id        (create-file)
+        snapshot-id    (uuid/next)
+        revision-id    (uuid/next)
+        ephemeral-id   (uuid/next)
+        page-id        (uuid/next)
+        fragment-id    (uuid/next)
+        snapshot-media (uuid/next)
+        revision-media (uuid/next)
+        page           {:objects {(uuid/next) {:fills [{:fill-image {:id snapshot-media}}]}}}]
+    (th/db-insert! :file-data {:file-id file-id :id fragment-id :type "fragment" :backend "db"
+                               :data (blob/encode page)})
+    (insert-snapshot file-id snapshot-id 0
+                     (blob/encode {:pages-index {page-id (th/fragment-pointer file-id fragment-id page-id)}}))
+    (insert-revision file-id revision-id 1 [{:type :add-media :object {:id revision-media}}])
+    (th/db-insert! :file-change {:file-id file-id :id ephemeral-id :kind fchanges/revision-kind
+                                 :revn 0 :deleted-at (ct/in-future "1h")})
+
+    (let [job-id (jobs/submit th/*system* {::jobs/name :index-file-refs
+                                           ::jobs/params {:file-id file-id}})
+          job    (finish-queued-job (th/db-get :job {:id job-id}))]
+      (t/is (= "completed" (:status job)))
+      (t/is (= {:file-id file-id :scheduled 2} (:result job))))
+    (t/is (empty? (th/db-query :file-change-refs {:file-id file-id})))
+    (t/is (= #{snapshot-id revision-id} (missing-change-ids file-id)))
+
+    (let [queued (index-jobs)]
+      (t/is (= 2 (count queued)))
+      (t/is (= #{(str file-id "/" snapshot-id) (str file-id "/" revision-id)}
+               (into #{} (map :label) queued)))
+      (let [completed (mapv finish-queued-job queued)]
+        (t/is (every? #(= "completed" (:status %)) completed))
+        (t/is (= #{{:file-id file-id :change-id snapshot-id :indexed true}
+                   {:file-id file-id :change-id revision-id :indexed true}}
+                 (into #{} (map :result) completed)))))
+
+    (t/is (= {snapshot-id [[fragment-id] [snapshot-media]]
+              revision-id [[] [revision-media]]}
+             (into {}
+                   (map (fn [{:keys [file-change-id fragment-ids media-ids]}]
+                          [file-change-id [(db/pgarray->vector fragment-ids)
+                                           (db/pgarray->vector media-ids)]]))
+                   (th/db-query :file-change-refs {:file-id file-id}))))
+    (t/is (empty? (refs/get-missing-change-ids th/*system* file-id 10)))
+    (t/is (= {:file-id file-id :scheduled 0} (run-file-index file-id)))
+    (t/is (= 2 (count (index-jobs))))))
+
 (t/deftest scheduler-queues-uncovered-changes-without-indexing
   (let [file-id    (create-file)
         change-ids (mapv #(UUID. 0 (long %)) (range 1 1035))
         first-id   (first change-ids)]
     (doseq [[i id] (map-indexed vector change-ids)]
-      (th/db-insert! :file-change {:file-id file-id :id id :kind fchanges/revision-kind
-                                   :revn (inc i)}))
+      (th/db-insert! :file-change {:file-id file-id :id id :kind fchanges/snapshot-kind
+                                   :revn (inc i)
+                                   :data (if (= id first-id) (blob/encode {}) (byte-array [1]))}))
     (db/run! th/*system* refs/index-change file-id first-id)
     (binding [cf/flags (conj cf/flags :feature-fdata-pointer-map)]
-      (let [id  (jobs/submit th/*system* {::jobs/name :index-file-change-refs-scheduler
+      (let [id  (jobs/submit th/*system* {::jobs/name :index-file-refs
                                           ::jobs/params {:file-id file-id}})
             job (jobs/get-job th/*system* id)]
         (t/is (= 1 (jobs/claim th/*system* id (:scheduled-at job))))
         (let [failure (ex/try! (jobs/complete th/*system* :job-id id
                                               :result {:file-id file-id :scheduled -1}))]
           (t/is (= :invalid-result (:code (ex-data failure)))))
-        (let [result (run-scheduler file-id)]
+        (let [result (run-file-index file-id)]
           (t/is (= {:file-id file-id :scheduled 1033} result))
           (t/is (= 1 (jobs/complete th/*system* :job-id id :result result)))
           (t/is (= result (:result (jobs/get-job th/*system* id))))))
-      (t/is (= {:file-id file-id :scheduled 0} (run-scheduler file-id)))
+      (t/is (= {:file-id file-id :scheduled 0} (run-file-index file-id)))
       (let [missing-id (uuid/next)]
-        (t/is (= {:file-id missing-id :scheduled 0} (run-scheduler missing-id)))))
+        (t/is (= {:file-id missing-id :scheduled 0} (run-file-index missing-id)))))
     (t/is (= (set (map str (rest change-ids)))
              (into #{} (map (comp :change-id db/decode-json-pgobject :params)) (index-jobs))))
     (t/is (= (set (rest change-ids)) (missing-change-ids file-id)))
@@ -87,25 +161,24 @@
         submit  jobs/submit
         calls   (atom 0)]
     (doseq [revn [1 2]]
-      (th/db-insert! :file-change {:file-id file-id :id (uuid/next) :kind fchanges/revision-kind
-                                   :revn revn}))
+      (insert-snapshot file-id (uuid/next) revn (blob/encode {})))
     (with-redefs [jobs/submit (fn [cfg options]
                                 (if (= 2 (swap! calls inc))
                                   (throw (ex-info "submission failed" {}))
                                   (submit cfg options)))]
       (t/is (thrown-with-msg? clojure.lang.ExceptionInfo #"submission failed"
-                              (run-scheduler file-id))))
+                              (run-file-index file-id))))
     (t/is (empty? (index-jobs)))
-    (t/is (= {:file-id file-id :scheduled 2} (run-scheduler file-id)))))
+    (t/is (= {:file-id file-id :scheduled 2} (run-file-index file-id)))))
 
 (t/deftest a-running-index-job-is-not-scheduled-again
   (let [file-id   (create-file)
         change-id (uuid/next)]
-    (th/db-insert! :file-change {:file-id file-id :id change-id :kind fchanges/revision-kind})
-    (t/is (= {:file-id file-id :scheduled 1} (run-scheduler file-id)))
+    (insert-revision file-id change-id 1 [])
+    (t/is (= {:file-id file-id :scheduled 1} (run-file-index file-id)))
     (let [{:keys [id scheduled-at]} (first (index-jobs))]
       (t/is (= 1 (jobs/claim th/*system* id scheduled-at)))
-      (t/is (= {:file-id file-id :scheduled 0} (run-scheduler file-id)))
+      (t/is (= {:file-id file-id :scheduled 0} (run-file-index file-id)))
       (let [failure (ex/try! (jobs/complete th/*system* :job-id id
                                             :result {:file-id file-id :change-id change-id :indexed 1}))]
         (t/is (= :invalid-result (:code (ex-data failure)))))
@@ -122,7 +195,7 @@
         revision (UUID. 0 2)]
     (th/db-insert! :file-change {:file-id file-id :id snapshot :kind fchanges/snapshot-kind
                                  :label "missing"})
-    (th/db-insert! :file-change {:file-id file-id :id revision :kind fchanges/revision-kind})
+    (insert-revision file-id revision 1 [])
 
     (t/is (= {:file-id file-id :change-id snapshot :indexed false} (run-index file-id snapshot)))
     (t/is (= {:file-id file-id :change-id revision :indexed true} (run-index file-id revision)))
@@ -133,14 +206,14 @@
         first-id   (UUID. 0 1)
         failing-id (UUID. 0 2)
         later-id   (UUID. 0 3)
-        payload    (blob/encode {:components (th/fragment-pointer file-id (uuid/next))})]
+        fragment   (uuid/next)
+        payload    (blob/encode {:components (th/fragment-pointer file-id fragment)})]
+    (th/db-insert! :file-data {:file-id file-id :id fragment :type "fragment" :backend "db"
+                               :data (blob/encode {})})
     (doseq [[revn id] (map-indexed vector [first-id failing-id later-id])]
-      (th/db-insert! :file-change {:file-id file-id :id id :kind fchanges/snapshot-kind
-                                   :revn revn :label "snapshot"})
-      (th/db-insert! :file-data {:file-id file-id :id id :type "snapshot" :backend "db"
-                                 :data (if (= id failing-id) (byte-array [1]) payload)}))
+      (insert-snapshot file-id id revn (if (= id failing-id) (byte-array [1]) payload)))
 
-    (t/is (= {:file-id file-id :scheduled 3} (run-scheduler file-id)))
+    (t/is (= {:file-id file-id :scheduled 3} (run-file-index file-id)))
     (t/is (:indexed (run-index file-id first-id)))
     (let [failure (ex/try! (run-index file-id failing-id))]
       (t/is (= ::wrk/retry (:type (ex-data failure))))

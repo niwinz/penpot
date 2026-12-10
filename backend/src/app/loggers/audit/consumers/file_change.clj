@@ -64,7 +64,7 @@
         snapshot-only-ids    (remove saved-ids snapshot-ids)
         fragment-gc-enabled? (contains? cf/flags :feature-fdata-pointer-map)]
     (doseq [file-id (into saved-ids snapshot-ids)]
-      (jobs/submit cfg {::jobs/name :index-file-change-refs-scheduler
+      (jobs/submit cfg {::jobs/name :index-file-refs
                         ::jobs/params {:file-id file-id}
                         ::jobs/label (str file-id)
                         ::jobs/dedupe true}))
