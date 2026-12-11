@@ -20,7 +20,6 @@
    [app.db.sql :as-alias sql]
    [app.features.fdata :as fdata]
    [app.features.file-changes :as fchanges]
-   [app.jobs :as jobs]
    [app.msgbus :as mbus]
    [app.storage :as sto]
    [app.storage.impl :as-alias stimpl]
@@ -298,8 +297,7 @@
                     :type "snapshot"
                     :storage-object-id nil
                     :data (blob/encode (:data file))
-                    :created-at created-at
-                    :deleted-at deleted-at})
+                    :created-at created-at})
 
     (assoc snapshot :snapshot-result :created)))
 
@@ -464,34 +462,35 @@
   (sm/check-fn schema:update-params))
 
 (defn update!
+  "Promote or rename a snapshot in the caller's transaction."
   [cfg params]
-
   (let [{:keys [id file-id label modified-at]}
         (check-update-params params)
 
         modified-at
-        (or modified-at (ct/now))]
+        (or modified-at (ct/now))
 
-    ;; Keep the metadata → payload lock order used by promotion and deletion.
-    (when (-> (db/update! cfg :file-change
-                          {:label label
-                           :created-by "user"
-                           ;; The partition runbook uses updated_at as a watermark.
-                           :updated-at (ct/now)
-                           :deleted-at nil}
-                          {:file-id file-id
-                           :id id}
-                          {::db/return-keys false})
-              (db/get-update-count)
-              (pos?))
+        ;; Keep the metadata → payload lock order used by promotion and deletion.
+        updated? (-> (db/update! cfg :file-change
+                                 {:label label
+                                  :created-by "user"
+                                  ;; The partition runbook uses updated_at as a watermark.
+                                  :updated-at (ct/now)
+                                  :deleted-at nil}
+                                 {:file-id file-id
+                                  :id id}
+                                 {::db/return-keys false})
+                     (db/get-update-count)
+                     (pos?))]
+    (when updated?
       (db/update! cfg :file-data
                   {:deleted-at nil
                    :modified-at modified-at}
                   {:file-id file-id
                    :id id
                    :type "snapshot"}
-                  {::db/return-keys false})
-      true)))
+                  {::db/return-keys false}))
+    updated?))
 
 (defn restore!
   "Restore a snapshot in the caller's transaction and return the new vern.
@@ -647,12 +646,6 @@
   (assert (uuid? file-id) "missing file-id")
   (assert (ct/inst? deleted-at) "missing deleted-at")
 
-  (jobs/submit cfg
-               {::jobs/name :delete-object
-                ::jobs/params {:object :snapshot
-                               :deleted-at deleted-at
-                               :file-id file-id
-                               :id id}})
   (db/update! cfg :file-change
               {:deleted-at deleted-at
                :updated-at (ct/now)}

@@ -81,8 +81,8 @@
 
 (defn- claim-binfile
   [job-id]
-  (let [job (jobs/claim-next th/*system* {:tenant (cf/get :tenant) :queue :binfile})]
-    (t/is (= job-id (:id job)))
+  (let [job (th/claim-job th/*system* job-id)]
+    (assert (= job-id (:id job)) "expected to claim the binfile job")
     job))
 
 (defn- job-row
@@ -345,6 +345,68 @@
       (t/is (some? (:deleted-at (th/db-get :upload-session {:id upload-id}
                                            {::db/remove-deleted false})))))))
 
+(t/deftest locked-owner-retries-without-consuming-upload
+  (let [profile (th/create-profile* 1)
+        upload  (upload-chunked! profile)
+        job-id  (submit-upload-import profile upload)
+        row     (job-row job-id)
+        session (th/db-get :upload-session {:id upload})
+        chunks  (th/db-query :upload-session-chunk {:session-id upload})
+        retry   (db/tx-run! th/*system*
+                            (fn [cfg]
+                              (db/exec-one! cfg ["SELECT id FROM profile WHERE id = ? FOR UPDATE" (:id profile)])
+                              (th/execute-job th/*system* row)))]
+    (t/is (= "retry" (:status retry)))
+    (t/is (= 1 (:attempt-no retry)))
+    (t/is (= :job-owner-busy (get-in retry [:error :code])))
+    (t/is (= 0 (:retry-num retry)))
+    (t/is (= session (th/db-get :upload-session {:id upload})))
+    (t/is (= chunks (th/db-query :upload-session-chunk {:session-id upload})))
+    (t/is (empty? (project-files (:default-project-id profile))))
+    ;; Make the scheduled retry eligible without changing its lifecycle state.
+    (th/db-exec! ["UPDATE job SET scheduled_at = clock_timestamp() WHERE id = ?" job-id])
+    (let [completed (th/execute-job th/*system* retry)]
+      (t/is (= "completed" (:status completed)))
+      (t/is (= 2 (:attempt-no completed)))
+      (t/is (= 0 (:retry-num completed)))
+      (t/is (= 1 (count (project-files (:default-project-id profile)))))
+      (t/is (some? (:deleted-at (th/db-get :upload-session {:id upload}
+                                           {::db/remove-deleted false})))))))
+
+(t/deftest upload-preparation-holds-owner-lock-through-import
+  (let [profile    (th/create-profile* 1)
+        upload     (upload-chunked! profile)
+        job-id     (submit-upload-import profile upload)
+        manifest   v3/get-manifest
+        import     v3/import-files!
+        lock-errors (atom [])
+        check-lock (fn []
+                     (swap! lock-errors conj
+                            (try
+                              (db/tx-run! th/*system*
+                                          (fn [tx-cfg]
+                                            (db/exec-one! tx-cfg
+                                                          ["SELECT id FROM profile WHERE id = ? FOR UPDATE NOWAIT"
+                                                           (:id profile)])))
+                              nil
+                              (catch java.sql.SQLException cause cause))))
+        consumed   (atom false)]
+    (with-redefs [v3/get-manifest
+                  (fn [cfg path]
+                    (reset! consumed
+                            (some? (:deleted-at (th/db-get :upload-session {:id upload}
+                                                           {::db/remove-deleted false}))))
+                    (check-lock)
+                    (manifest cfg path))
+                  v3/import-files! (fn [cfg]
+                                     (check-lock)
+                                     (import cfg))]
+      (run-one (runner-cfg "binfile")))
+    (t/is @consumed)
+    (t/is (= ["55P03" "55P03"] (mapv #(some-> ^java.sql.SQLException % .getSQLState) @lock-errors)))
+    (t/is (= "completed" (:status (job-row job-id))))
+    (t/is (seq (project-files (:default-project-id profile))))))
+
 (t/deftest legacy-resource-backed-import-still-runs
   (let [profile  (th/create-profile* 1)
         resource (js/put-resource th/*system* (:id profile)
@@ -390,7 +452,7 @@
         upload  (upload-chunked! profile)
         job-id  (submit-upload-import profile upload)]
     (th/db-exec! ["UPDATE upload_session SET created_at = now() - interval '2 hours' WHERE id = ?" upload])
-    (th/run-legacy-objects-gc {})
+    (th/run-task! :upload-sessions-gc {})
     (run-one (runner-cfg "binfile"))
     (t/is (= "failed" (:status (job-row job-id))))
     (t/is (empty? (project-files (:default-project-id profile))))))
@@ -409,7 +471,7 @@
       (let [assembly (future (db/tx-run! th/*system* media/assemble-chunks (:id profile) upload))]
         (try
           (await-value entered)
-          (th/run-legacy-objects-gc {})
+          (th/run-task! :upload-sessions-gc {})
           (t/is (some? (th/db-get :upload-session {:id upload})))
           (t/is (= 1 (:count (th/db-exec-one! ["SELECT count(*) AS count FROM upload_session_chunk WHERE session_id = ?" upload]))))
           (finally
@@ -435,7 +497,7 @@
                   media/validate-upload-session (fn [cfg & args]
                                                   (deliver pid (:pid (db/exec-one! cfg ["SELECT pg_backend_pid() AS pid"])))
                                                   (apply validate cfg args))]
-      (let [gc (future (th/run-legacy-objects-gc {}))]
+      (let [gc (future (th/run-task! :upload-sessions-gc {}))]
         (try
           (await-value entered)
           (let [assembly (future (try
@@ -833,6 +895,7 @@
       (let [cfg (bfc/export-cfg (th/get-attempt-cfg th/*system* job-id)
                                 {:file-ids    #{file-id}
                                  :export-type :detach-libraries
+                                 :profile-id  (:id profile)
                                  :output      (tmp/tempfile* :suffix ".penpot")})
             context (jobs/make-context (jobs/get-job th/*system* job-id))]
         (bfj/check-active cfg context)
