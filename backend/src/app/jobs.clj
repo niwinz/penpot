@@ -62,6 +62,7 @@
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
+   [app.features.profile-purge :as profile-purge]
    [app.jobs.metrics :as metrics]
    [app.metrics :as mtx]
    [app.msgbus :as mbus]
@@ -525,6 +526,7 @@
                 :hint "job result retention must not be negative"))
     (db/tx-run! cfg
                 (fn [{:keys [::db/conn]}]
+                  (profile-purge/check-job-admission conn profile-id)
                   (if-let [result
                            (db/exec-one! conn [sql id job-name tenant payload
                                                (physical-queue queue) label priority max-retries
@@ -641,7 +643,7 @@
   #{"completed" "failed" "cancelled" "aborted"})
 
 (def ^:private known-retry-reasons
-  #{"backoff" "noop" "lease-recovery"})
+  #{"backoff" "noop" "lease-recovery" "waiting-children"})
 
 (def ^:private max-progress-key-length
   "Longest accepted `:stage` or counter key. They name a vocabulary, they
@@ -1035,9 +1037,9 @@
 ;;
 ;; Every metric is registered with `db/after-commit` from inside the
 ;; transaction, next to the event, so it lands on the outermost commit
-;; whatever that is: a rolled back transition is never counted. Each
-;; writer owns that transaction (see `db/own-transaction`), so the commit
-;; in question is always its own.
+;; whatever that is: a rolled back transition is never counted. Lifecycle
+;; writers normally own their transaction; `complete-with-write` joins the
+;; caller's transaction so its completion commits with the business write.
 ;;
 ;; That callback swallows exceptions, which is why every writer below
 ;; opens with `(assert (mtx/instance cfg) ...)`. It reads like a
@@ -1162,24 +1164,44 @@
 
 (defn- store-retry
   [cfg {:keys [id attempt-no] :as job} at scheduled-at retry-num error reason]
-  (db/exec-one! cfg [sql:retry-job at scheduled-at retry-num (db/json error) id])
+  (db/exec-one! cfg [sql:retry-job at scheduled-at retry-num (when error (db/json error)) id])
   (insert-event cfg id "retry" {:attempt attempt-no :reason (name reason)})
   (db/after-commit #(metrics/record-retry cfg (:name job) reason))
   1)
 
 (defn retry-job
-  "Schedule another invocation of the current replay-safe attempt. The
-  failure budget is distinct from the sequence of recorded attempts."
+  "Schedule another invocation when the current attempt permits replay
+  or when a binfile handler suspended before publication."
   [cfg job-id next-retry-num scheduled-at error reason]
   (assert (mtx/instance cfg) "missing ::mtx/metrics on the jobs cfg")
   (check-job-error error)
   (db/tx-run! (db/own-transaction cfg)
               (fn [tx-cfg]
-                (let [job (get-locked-attempt tx-cfg job-id)]
-                  (if (:replay-safe job)
-                    (store-retry tx-cfg job (:attempt-at job) scheduled-at
-                                 next-retry-num error reason)
-                    0)))))
+                (if-let [job (get-locked-attempt tx-cfg job-id)]
+                  (let [owner-busy (and (= :noop reason)
+                                        (wrk/owner-busy-retry? job (assoc error :strategy ::wrk/noop)))]
+                    (if (or owner-busy (:replay-safe job))
+                      (store-retry tx-cfg job (:attempt-at job) scheduled-at
+                                   (if owner-busy (:retry-num job) next-retry-num)
+                                   error reason)
+                      0))
+                  0))))
+
+(defn reschedule-with-write
+  "Yield a replay-safe job while it waits for dependent work. Schedule the same
+   row after `delay` without spending a retry, in the caller's write transaction.
+   Let an interruption roll back the dependent work if the attempt cannot yield."
+  [cfg job-id delay]
+  (assert (mtx/instance cfg) "missing ::mtx/metrics on the jobs cfg")
+  (assert (and (db/connection-map? cfg)
+               (identical? (::db/conn cfg) db/*after-commit-conn*))
+          "expected a connection in the caller's transaction")
+  (when-not (when-let [{:keys [attempt-at retry-num replay-safe is-user-job profile-id] :as job}
+                       (get-locked-attempt cfg job-id)]
+              (when (and replay-safe (not (and is-user-job (nil? profile-id))))
+                (store-retry cfg job attempt-at (ct/plus attempt-at delay)
+                             retry-num nil :waiting-children)))
+    (interrupt-attempt job-id nil)))
 
 ;; --- TERMINAL TRANSITIONS
 
@@ -1286,35 +1308,55 @@
                 :hint "resource-id must be a uuid"
                 :resource-id resource-id))))
 
+(defn- complete-job
+  [cfg {:keys [job-id result resource-id resource-validator]} cancel-detached]
+  (if-let [job (get-locked-terminal-attempt cfg job-id)]
+    (if (and (:is-user-job job) (nil? (:profile-id job)))
+      (do
+        (when cancel-detached
+          (store-terminal cfg job (:attempt-at job) "cancelled" {}))
+        0)
+      (do
+        (when (and resource-id (:resource-id job))
+          (ex/raise :type :validation
+                    :code :resource-already-associated
+                    :hint "the job already has a resource, it cannot be replaced"
+                    :job-id job-id
+                    :resource-id (:resource-id job)))
+        (check-result (get (get-defs cfg) (keyword (:name job))) result)
+        (let [at (if (and resource-id resource-validator)
+                   (do
+                     (resource-validator cfg job resource-id)
+                     ;; The object lock can outlast the lease.
+                     (get-db-now cfg))
+                   (:attempt-at job))]
+          (if (permitted-attempt? cfg job at)
+            (store-terminal cfg job at "completed" {:result result :resource-id resource-id})
+            0))))
+    0))
+
+(defn complete-with-write
+  "Complete a job in the caller's write transaction and return its result.
+   The caller must let an interruption roll back its writes if the job has
+   lost its attempt or its user owner has been detached."
+  [cfg job-id result]
+  (assert (mtx/instance cfg) "missing ::mtx/metrics on the jobs cfg")
+  (assert (db/connection-map? cfg) "expected a connection in the caller's transaction")
+  (when (zero? (complete-job cfg {:job-id job-id :result result} false))
+    (interrupt-attempt job-id nil))
+  result)
+
 (defn complete
   "Validate and commit the result, resource and end event of the current
   attempt. An optional resource validator runs in that transaction after
-  checking ownership of the attempt. A stale or expired attempt returns zero."
-  [cfg & {:keys [job-id attempt-token result resource-id resource-validator]}]
+  checking ownership of the attempt. A stale or expired attempt returns zero
+  without making changes. The current attempt of a detached user job cancels
+  the job instead of publishing its result and returns zero."
+  [cfg & {:keys [attempt-token resource-id] :as options}]
   (assert (mtx/instance cfg) "missing ::mtx/metrics on the jobs cfg")
   (check-resource-id resource-id)
   (let [cfg (cond-> cfg attempt-token (assoc ::attempt-token attempt-token))]
-    (db/tx-run! (db/own-transaction cfg)
-                (fn [tx-cfg]
-                  (if-let [job (get-locked-terminal-attempt tx-cfg job-id)]
-                    (do
-                      (when (and resource-id (:resource-id job))
-                        (ex/raise :type :validation
-                                  :code :resource-already-associated
-                                  :hint "the job already has a resource, it cannot be replaced"
-                                  :job-id job-id
-                                  :resource-id (:resource-id job)))
-                      (check-result (get (get-defs tx-cfg) (keyword (:name job))) result)
-                      (let [at (if (and resource-id resource-validator)
-                                 (do
-                                   (resource-validator tx-cfg job resource-id)
-                                   ;; The object lock can outlast the lease.
-                                   (get-db-now tx-cfg))
-                                 (:attempt-at job))]
-                        (if (permitted-attempt? tx-cfg job at)
-                          (store-terminal tx-cfg job at "completed" {:result result :resource-id resource-id})
-                          0)))
-                    0)))))
+    (db/tx-run! (db/own-transaction cfg) complete-job options true)))
 
 ;; --- FAIL
 
@@ -1391,7 +1433,7 @@
     (let [at (get-db-now cfg)]
       (when (db/exec-one! cfg [(str "SELECT id FROM job WHERE id = ? AND " sql:abandoned-legacy)
                                job-id at (db/interval (cf/get-jobs-lease))])
-        (let [ttl     (if (:profile-id job) (cf/get-jobs-user-ttl) (cf/get-jobs-retention))
+        (let [ttl     (if (:is-user-job job) (cf/get-jobs-user-ttl) (cf/get-jobs-retention))
               expires (:expires-at job)
               expires (if (and expires (ct/is-after? expires at))
                         expires

@@ -40,10 +40,9 @@
    [app.rpc.helpers :as rph]
    [app.storage.tmp :as tmp]
    [app.tasks.file-gc :as fgc]
-   [app.tasks.objects-gc :as ogc]
    [app.util.blob :as blob]
    [app.util.services :as sv]
-   [app.worker.runner]
+   [app.worker.runner :as runner]
    [clojure.java.io :as io]
    [clojure.spec.alpha :as s]
    [clojure.test :as t]
@@ -772,10 +771,63 @@
   [params]
   (fgc/execute-file-gc *system* params))
 
-(defn run-legacy-objects-gc
-  "Exercise the physical purge implementation without invoking the paused job."
-  [params]
-  (ogc/execute-objects-gc (assoc *system* ::ogc/chunk-size 100) params))
+(defn claim-job
+  "Claim the specified ready job without executing its neighbors."
+  [cfg job-id]
+  (let [{:keys [tenant queue name delivery-mode]} (db/get* cfg :job {:id job-id})]
+    (when (= "postgres" delivery-mode)
+      (db/tx-run! (db/own-transaction cfg)
+                  (fn [tx-cfg]
+                    ;; Simulate other workers holding the neighboring rows.
+                    ;; The real claim still decides whether the target is ready.
+                    (db/exec! tx-cfg ["SELECT id FROM job
+                                       WHERE tenant = ? AND queue = ? AND name = ? AND id <> ?
+                                         AND delivery_mode = 'postgres' AND status IN ('new', 'retry')
+                                       FOR UPDATE SKIP LOCKED" tenant queue name job-id])
+                    (let [job (jobs/claim-next cfg {:tenant tenant
+                                                    :queue (subs queue (count "postgres/"))
+                                                    :names [name]})]
+                      (assert (or (nil? job) (= job-id (:id job))) "expected to claim the selected job")
+                      job))))))
+
+(defn execute-job
+  "Claim and settle a test job, returning its decoded ledger state."
+  [cfg {:keys [id]}]
+  (let [job (or (claim-job cfg id)
+                (throw (ex-info "Expected a ready test job" {:job-id id})))
+        cfg (assoc cfg ::jobs/attempt-token (:attempt-token job))]
+    (try
+      (let [outcome (#'runner/execute-job cfg job)]
+        (#'runner/save-outcome cfg job outcome)
+        (let [row (update (jobs/get-job cfg id) :error jobs/decode-job-error)]
+          (cond-> row
+            (= :interrupted (:status outcome)) (assoc :status "interrupted"))))
+      (finally
+        (jobs/cleanup-throttle id (:attempt-token job))))))
+
+(defn run-legacy-purge
+  "Run one job through the durable path formerly owned by the legacy collector."
+  [object id]
+  (let [[job key] (case object
+                    :file [:purge-file :file-id]
+                    :project [:purge-project :project-id]
+                    :team [:purge-team :team-id]
+                    :profile [:purge-profile :profile-id])
+        job-id    (jobs/submit *system* {::jobs/name job
+                                         ::jobs/queue :purge
+                                         ::jobs/replay-safe true
+                                         ::jobs/params {key id :legacy true}})
+        row       (jobs/get-job *system* job-id)]
+    (:result (execute-job *system* row))))
+
+(defn run-pending-restore
+  "Run the pending restore through the PostgreSQL worker."
+  []
+  (let [rows (db/exec! *system* ["select * from job where name = ? and status = 'new'"
+                                 "restore-deleted-team-files"])]
+    (when-not (= 1 (count rows))
+      (throw (ex-info "Expected one pending restore job" {:count (count rows)})))
+    (execute-job *system* (first rows))))
 
 (def sql:pending-jobs
   "select * from job

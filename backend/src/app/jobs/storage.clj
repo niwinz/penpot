@@ -111,6 +111,15 @@
                 :job-id (:id context)
                 :resource-id resource-id))))
 
+(defn- remove-resource
+  [cfg resource-id job-id]
+  (let [storage (sto/resolve cfg ::db/reuse-conn true)
+        deleted (sto/del-object! storage resource-id)]
+    (when job-id
+      (db/update! cfg :job {:resource-id nil :modified-at (ct/now)} {:id job-id}
+                  {::db/return-keys false}))
+    (or deleted (some? job-id))))
+
 (defn release-resource
   "Release a job resource.
 
@@ -138,14 +147,7 @@
           (let [attached (when job-id
                            (db/get* tx-cfg :job {:id job-id :resource-id resource-id}))]
             (if (or (nil? job-id) attached)
-              (let [storage (sto/resolve tx-cfg ::db/reuse-conn true)
-                    deleted (sto/del-object! storage resource-id)]
-                (when attached
-                  (db/update! tx-cfg :job
-                              {:resource-id nil :modified-at (ct/now)}
-                              {:id job-id}
-                              {::db/return-keys false}))
-                (or deleted (some? attached)))
+              (remove-resource tx-cfg resource-id job-id)
               false))))
        (catch Throwable cause
          (when-not (= :interrupt (:type (ex-data cause)))
@@ -154,6 +156,20 @@
                   :resource-id (str resource-id)
                   :cause cause))
          false)))))
+
+(defn release-terminal-input
+  "Release the still-attached package of a detached import in its terminal
+  hook's transaction. A failure rolls back the cleanup and the transition."
+  [cfg {:keys [id resource-id]}]
+  (assert (db/connection-map? cfg) "expected the terminal transaction")
+  (when (and resource-id
+             (db/exec-one! cfg ["SELECT id FROM job
+                                 WHERE id = ? AND resource_id = ?
+                                   AND name = 'import-binfile'
+                                   AND status IN ('completed', 'failed', 'cancelled')
+                                   AND is_user_job AND profile_id IS NULL
+                                 FOR UPDATE" id resource-id]))
+    (remove-resource cfg resource-id id)))
 
 (defn release-input
   "Release the package a job consumed.

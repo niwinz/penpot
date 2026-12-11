@@ -24,46 +24,46 @@
   []
   (th/db-query :job {:name "delete-object"}))
 
-(t/deftest revoked-demo-purge-rolls-back-profile-and-delete-job
+(defn- submit-demo-purge
+  [params]
+  (jobs/submit th/*system* {::jobs/name :demo-purge ::jobs/params params}))
+
+(t/deftest revoked-demo-purge-rolls-back-profile-mark
   (let [profile-id (:id (th/create-profile* 1 {:is-demo true}))
         params     {:profile-id profile-id}
-        job-id     (attempt/submit-and-claim :demo-purge :default params)
-        submit     jobs/submit
+        job-id     (submit-demo-purge params)
+        update     db/update!
+        _          (assert (= job-id (:id (th/claim-job th/*system* job-id))))
         cause      (attempt/run-with-revocation
                     job-id
                     (fn [pause]
-                      (with-redefs [jobs/submit (fn [cfg options]
-                                                  (let [id (submit cfg options)]
-                                                    (when (= :delete-object (::jobs/name options))
-                                                      (pause))
-                                                    id))]
+                      (with-redefs [db/update! (fn [cfg table changes where & options]
+                                                 (let [result (apply update cfg table changes where options)]
+                                                   (when (and (= table :profile) (= where {:id profile-id}))
+                                                     (pause))
+                                                   result))]
                         (th/run-claimed-handler th/*system* job-id params))))]
     (t/is (= :job-interrupted (:code (ex-data cause))))
     (t/is (nil? (get-profile-deadline profile-id)))
     (t/is (empty? (get-delete-jobs)))
     (t/is (= "cancelled" (:status (jobs/get-job th/*system* job-id))))))
 
-(defn- check-profile-and-delete-job
-  [profile-id deleted-at]
-  (let [rows       (get-delete-jobs)
-        definition (jobs/get-job-def (jobs/get-defs th/*system*) :delete-object)]
-    (t/is (= deleted-at (get-profile-deadline profile-id)))
-    (t/is (= 1 (count rows)))
-    (t/is (= {:object :profile :id profile-id :deleted-at deleted-at}
-             (some->> rows first :params (jobs/decode-params definition))))))
-
-(t/deftest active-demo-purge-commits-profile-and-delete-job
+(t/deftest active-demo-purge-commits-only-the-profile-mark
   (let [profile-id (:id (th/create-profile* 1 {:is-demo true}))
-        params     {:profile-id profile-id}
-        job-id     (attempt/submit-and-claim :demo-purge :default params)
-        now        (ct/inst "2025-10-31T00:00:00Z")]
-    (binding [ct/*clock* (ct/fixed-clock now)]
-      (th/run-claimed-handler th/*system* job-id params))
-    (check-profile-and-delete-job profile-id now)))
+        job-id     (submit-demo-purge {:profile-id profile-id})
+        now        (ct/inst "2025-10-31T00:00:00Z")
+        job        (binding [ct/*clock* (ct/fixed-clock now)]
+                     (th/execute-job th/*system* {:id job-id}))]
+    (t/is (= "completed" (:status job)))
+    (t/is (= now (get-profile-deadline profile-id)))
+    (t/is (empty? (get-delete-jobs)))))
 
-(t/deftest direct-demo-purge-works-without-an-attempt
+(t/deftest direct-demo-purge-preserves-an-existing-deadline
   (let [profile-id (:id (th/create-profile* 1 {:is-demo true}))
-        now        (ct/inst "2025-10-31T00:00:00Z")]
+        now        (ct/inst "2025-10-31T00:00:00Z")
+        deadline   (ct/minus now (ct/duration "1h"))]
+    (th/db-update! :profile {:deleted-at deadline} {:id profile-id})
     (binding [ct/*clock* (ct/fixed-clock now)]
       (th/run-task! :demo-purge {:profile-id profile-id}))
-    (check-profile-and-delete-job profile-id now)))
+    (t/is (= deadline (get-profile-deadline profile-id)))
+    (t/is (empty? (get-delete-jobs)))))

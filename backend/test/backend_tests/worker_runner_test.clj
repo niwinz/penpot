@@ -231,22 +231,134 @@
       (t/is (= :uncertain (:code (jobs/decode-job-error (:error row)))))
       (t/is (= ["start" "end"] (get-events id))))))
 
-(t/deftest runner-retries-a-replay-safe-failure-within-the-budget
-  (let [handler (fn [_ _] (throw (ex-info "temporary failure" {:code :temporary})))
+(t/deftest runner-retries-real-failures-within-the-budget-but-does-not-count-waiting
+  (let [calls   (atom 0)
+        handler (fn [{:keys [id]} _]
+                  (if (= 2 (swap! calls inc))
+                    (db/tx-run! th/*system* jobs/reschedule-with-write id (ct/duration "30s"))
+                    (throw (ex-info "temporary failure" {:code :temporary}))))
         cfg     (make-cfg handler)
-        id      (submit cfg {::jobs/replay-safe true ::jobs/max-retries 1})]
+        id      (submit cfg {::jobs/replay-safe true ::jobs/max-retries 1})
+        advance #(db/exec-one! cfg ["UPDATE job SET scheduled_at = now() - interval '1 second' WHERE id = ?" id])]
     (run-one cfg)
     (let [row (jobs/get-job cfg id)]
       (t/is (= "retry" (:status row)))
       (t/is (= 1 (:retry-num row)))
+      (t/is (= :temporary (:code (jobs/decode-job-error (:error row)))))
+      (t/is (= ["start" "retry"] (get-events id))))
+    (advance)
+    (run-one cfg)
+    (let [row (jobs/get-job cfg id)]
+      (t/is (= "retry" (:status row)))
+      (t/is (= 1 (:retry-num row)))
+      (t/is (nil? (:error row)))
+      (t/is (= ["start" "retry" "start" "retry"] (get-events id))))
+    (advance)
+    (run-one cfg)
+    (let [row (jobs/get-job cfg id)]
+      (t/is (= "failed" (:status row)))
+      (t/is (= 3 (:attempt-no row)))
+      (t/is (= 1 (:retry-num row)))
+      (t/is (= :temporary (:code (jobs/decode-job-error (:error row)))))
+      (t/is (= ["start" "retry" "start" "retry" "start" "end"] (get-events id))))))
+
+(t/deftest runner-ignores-the-returned-result-after-the-handler-reschedules
+  (let [base-cfg (make-cfg nil)
+        handler  (fn [{:keys [id]} {:keys [kind]}]
+                   (if (= kind :child)
+                     {:child true}
+                     (db/tx-run! base-cfg
+                                 (fn [tx-cfg]
+                                   (submit tx-cfg {::jobs/params {:kind :child :id (uuid/next)}})
+                                   (jobs/reschedule-with-write tx-cfg id (ct/duration "30s"))
+                                   (t/is (nil? (jobs/claim-next base-cfg (get-scope))))
+                                   {:waiting true}))))
+        cfg      (assoc-in base-cfg [::jobs/defs :echo ::jobs/handler] handler)
+        id       (submit cfg {::jobs/replay-safe true ::jobs/priority 200})
+        attempt  (jobs/claim-next cfg (get-scope))
+        terminal (get-terminal-count cfg "echo" "completed")]
+    (#'runner/run-job cfg attempt)
+    (let [row (jobs/get-job cfg id)]
+      (t/is (= "retry" (:status row)))
+      (t/is (nil? (:result row)))
+      (t/is (= ["start" "retry"] (get-events id)))
+      (t/is (= terminal (get-terminal-count cfg "echo" "completed"))))
+    (jobs/reconcile-expired cfg (cf/get :tenant))
+    (t/is (= ["start" "retry"] (get-events id)))
+    (let [child (jobs/claim-next cfg (get-scope))]
+      (t/is (some? child))
+      (t/is (not= id (:id child)))
+      (#'runner/run-job cfg child)
+      (t/is (= {:child true} (:result (jobs/get-job cfg (:id child))))))
+    (t/is (nil? (jobs/claim-next cfg (get-scope))))
+    (db/exec-one! cfg ["UPDATE job SET scheduled_at = now() - interval '1 second' WHERE id = ?" id])
+    (let [reclaimed (jobs/claim-next cfg (get-scope))]
+      (t/is (= id (:id reclaimed)))
+      (t/is (= 2 (:attempt-no reclaimed)))
+      (t/is (not= (:attempt-token attempt) (:attempt-token reclaimed))))))
+
+(t/deftest runner-ignores-a-late-handler-failure-after-a-new-attempt-starts
+  (let [yielded  (promise)
+        release  (promise)
+        handler  (fn [{:keys [id]} _]
+                   (db/tx-run! th/*system* jobs/reschedule-with-write id (ct/duration "30s"))
+                   (deliver yielded true)
+                   (await-value release)
+                   (throw (ex-info "failure after yielding" {:code :late-failure})))
+        cfg      (make-cfg handler)
+        id       (submit cfg {::jobs/replay-safe true ::jobs/max-retries 0})
+        terminal (get-terminal-count cfg "echo" "failed")
+        old-pass (future (run-one cfg))]
+    (try
+      (await-value yielded)
+      (db/exec-one! cfg ["UPDATE job SET scheduled_at = now() - interval '1 second' WHERE id = ?" id])
+      (let [reclaimed (jobs/claim-next cfg (get-scope))]
+        (t/is (= id (:id reclaimed)))
+        (t/is (= 2 (:attempt-no reclaimed)))
+        (deliver release true)
+        (t/is (true? (await-value old-pass)))
+        (t/is (= (select-keys reclaimed [:status :attempt-token :lease-until])
+                 (select-keys (db/get* cfg :job {:id id}) [:status :attempt-token :lease-until])))
+        (t/is (= ["start" "retry" "start"] (get-events id)))
+        (t/is (= terminal (get-terminal-count cfg "echo" "failed"))))
+      (finally
+        (deliver release true)
+        (await-value old-pass)))))
+
+(t/deftest runner-suspends-a-binfile-job-before-work-without-retry-budget
+  (let [calls   (atom 0)
+        handler (fn [_ _]
+                  (if (= 1 (swap! calls inc))
+                    (throw (ex-info "job owner is busy"
+                                    {:type ::wrk/retry :strategy ::wrk/noop :code :job-owner-busy}))
+                    {:ok true}))
+        cfg     (let [cfg (make-cfg handler)]
+                  (assoc-in cfg [::jobs/defs :import-binfile]
+                            (assoc (get-in cfg [::jobs/defs :echo]) ::jobs/name :import-binfile)))
+        id      (submit cfg {::jobs/name :import-binfile ::jobs/max-retries 0})]
+    (run-one cfg)
+    (let [row (jobs/get-job cfg id)]
+      (t/is (= "retry" (:status row)))
+      (t/is (= 0 (:retry-num row)))
+      (t/is (false? (:replay-safe row)))
       (t/is (= ["start" "retry"] (get-events id))))
     (db/exec-one! cfg ["UPDATE job SET scheduled_at = now() - interval '1 second' WHERE id = ?" id])
     (run-one cfg)
     (let [row (jobs/get-job cfg id)]
-      (t/is (= "failed" (:status row)))
+      (t/is (= "completed" (:status row)))
+      (t/is (= 0 (:retry-num row)))
       (t/is (= 2 (:attempt-no row)))
-      (t/is (= 1 (:retry-num row)))
       (t/is (= ["start" "retry" "start" "end"] (get-events id))))))
+
+(t/deftest runner-does-not-suspend-a-non-binfile-job-on-owner-contention
+  (let [handler (fn [_ _]
+                  (throw (ex-info "job owner is busy"
+                                  {:type ::wrk/retry :strategy ::wrk/noop :code :job-owner-busy})))
+        cfg     (make-cfg handler)
+        id      (submit cfg {})]
+    (run-one cfg)
+    (t/is (= "failed" (:status (jobs/get-job cfg id))))
+    (t/is (= ["start" "end"] (get-events id)))))
 
 (t/deftest runner-skips-work-when-the-confirmed-attempt-was-revoked
   (let [calls (atom 0)
@@ -285,13 +397,29 @@
       (t/is (= :data-validation (:code (jobs/decode-job-error (:error row)))))
       (t/is (zero? (:retry-num row))))))
 
-(t/deftest runner-preserves-valid-legacy-domain-command
+(t/deftest runner-completes-a-paused-file-gc-scheduler-without-retry
   (let [cfg (assoc (make-cfg nil) ::jobs/defs (jobs/get-defs th/*system*))
-        id  (jobs/submit cfg {::jobs/name :objects-gc
+        id  (jobs/submit cfg {::jobs/name :file-gc-scheduler
                               ::jobs/queue :runner-test
-                              ::jobs/params {:skip-delay true}})]
+                              ::jobs/params {:min-age "1h"}})]
     (run-one cfg)
-    (t/is (= "completed" (:status (jobs/get-job cfg id))))))
+    (let [{:keys [status retry-num result error]} (jobs/get-job cfg id)]
+      (t/is (= "completed" status))
+      (t/is (zero? retry-num))
+      (t/is (nil? result))
+      (t/is (nil? error)))))
+
+(t/deftest runner-completes-a-paused-file-gc-job-without-retry
+  (let [cfg (assoc (make-cfg nil) ::jobs/defs (jobs/get-defs th/*system*))
+        id  (jobs/submit cfg {::jobs/name :file-gc
+                              ::jobs/queue :runner-test
+                              ::jobs/params {:file-id (uuid/next) :revn 0}})]
+    (run-one cfg)
+    (let [{:keys [status retry-num result error]} (jobs/get-job cfg id)]
+      (t/is (= "completed" status))
+      (t/is (zero? retry-num))
+      (t/is (nil? result))
+      (t/is (nil? error)))))
 
 (t/deftest runner-does-not-claim-a-future-job
   (let [cfg (make-cfg (fn [_ _] (throw (AssertionError. "future job should not run"))))
@@ -351,6 +479,22 @@
                                                    RAISE EXCEPTION 'test deadlock' USING ERRCODE = '40P01';
                                                  END; $$"]))))]
     (f cfg writes)))
+(t/deftest runner-rejects-pending-retired-deletion-job
+  (let [cfg (assoc (make-cfg nil) ::jobs/defs (jobs/get-defs th/*system*))
+        id  (:id (th/db-insert! :job {:name "delete-object"
+                                      :tenant (cf/get :tenant)
+                                      :queue "postgres/runner-test"
+                                      :delivery-mode "postgres"
+                                      :params (db/json {:object "file" :id (uuid/next)})}))]
+    (t/is (not (contains? (jobs/get-defs cfg) :delete-object)))
+    (run-one cfg)
+    (let [row   (jobs/get-job cfg id)
+          error (jobs/decode-job-error (:error row))]
+      (t/is (= "failed" (:status row)))
+      (t/is (= 0 (:retry-num row)))
+      (t/is (= :not-found (:type error)))
+      (t/is (= :no-job-definition (:code error)))
+      (t/is (= ["start" "end"] (get-events id))))))
 
 (t/deftest runner-retries-storing-the-outcome-after-a-deadlock
   (let [calls (atom 0)

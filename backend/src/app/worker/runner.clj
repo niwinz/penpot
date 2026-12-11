@@ -61,18 +61,21 @@
 (defn- failure-outcome
   [{:keys [id name retry-num max-retries replay-safe] :as job} cause]
   (let [{:keys [code] :as data} (ex-data cause)]
-    (l/err :hint (str "unhandled exception on job " name)
-           ::l/context (assoc (cf/logging-context) :params (job-report job))
-           :name name
-           :job-id (str id)
-           :cause cause)
-    {:status (if (and replay-safe
-                      (< retry-num max-retries)
-                      (not (::wrk/non-retryable data))
-                      (not (contains? #{:no-job-definition :data-validation} code)))
-               :retry
-               :failed)
-     :error (error-report cause)}))
+    (if (and (not (::wrk/non-retryable data)) (wrk/owner-busy-retry? job data))
+      {:status :suspended :error (error-report cause)}
+      (do
+        (l/err :hint (str "unhandled exception on job " name)
+               ::l/context (assoc (cf/logging-context) :params (job-report job))
+               :name name
+               :job-id (str id)
+               :cause cause)
+        {:status (if (and replay-safe
+                          (< retry-num max-retries)
+                          (not (::wrk/non-retryable data))
+                          (not (contains? #{:no-job-definition :data-validation} code)))
+                   :retry
+                   :failed)
+         :error (error-report cause)}))))
 
 (defn- execute-job
   [cfg {:keys [id name attempt-no attempt-token] :as job}]
@@ -111,6 +114,7 @@
                                 :resource-id (:resource-id result))
                  (jobs/complete cfg :job-id (:id job) :result result))
     :failed (jobs/fail cfg (:id job) error)
+    :suspended (jobs/retry-job cfg (:id job) (:retry-num job) (ct/in-future "1s") error :noop)
     :retry (let [next-retry (inc (:retry-num job))
                  delay-ms   (* 1000 (bit-shift-left 1 (min 8 (dec next-retry))))
                  scheduled  (ct/plus (ct/now) (ct/duration delay-ms))]

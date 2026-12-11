@@ -16,7 +16,9 @@
    [app.common.exceptions :as ex]
    [app.common.schema :as sm]
    [app.common.time :as ct]
+   [app.common.uuid :as uuid]
    [app.db :as db]
+   [app.features.project-modified :as project-modified]
    [app.jobs :as jobs]
    [app.jobs.storage :as js]
    [app.loggers.audit :as audit]
@@ -27,8 +29,10 @@
    [app.rpc.commands.projects :as projects]
    [app.rpc.commands.teams :as teams]
    [app.storage :as sto]
+   [app.worker :as-alias wrk]
    [datoteka.fs :as fs]
-   [integrant.core :as ig]))
+   [integrant.core :as ig])
+  (:import java.sql.SQLException))
 
 (def schema:params
   "Business params of an import: where the package goes, its name, the
@@ -112,6 +116,24 @@
                :type :validation
                :code :invalid-result))
 
+(defn- lock-job-owner
+  [{:keys [::db/conn]} {:keys [id profile-id]}]
+  (when-not (uuid? profile-id)
+    (ex/raise :type :not-found :code :job-owner-unavailable
+              ::wrk/non-retryable true))
+  (let [profile (try
+                  (db/exec-one! conn ["SELECT id FROM profile WHERE id = ? FOR KEY SHARE NOWAIT" profile-id])
+                  (catch SQLException cause
+                    (if (= "55P03" (.getSQLState cause))
+                      (throw (ex-info "job owner is busy"
+                                      {:type ::wrk/retry :strategy ::wrk/noop :code :job-owner-busy}
+                                      cause))
+                      (throw cause))))
+        job     (db/exec-one! conn ["SELECT profile_id FROM job WHERE id = ?" id])]
+    (when-not (and profile (= profile-id (:profile-id job)))
+      (ex/raise :type :not-found :code :job-owner-unavailable
+                ::wrk/non-retryable true))))
+
 (defn- touch-project
   "Mark the destination project as modified.
 
@@ -119,10 +141,7 @@
   project on an update, so a project that just received files keeps its
   old date and stays where it was in the list."
   [cfg project-id]
-  (db/update! cfg :project
-              {:modified-at (ct/now)}
-              {:id project-id}
-              {::db/return-keys false}))
+  (project-modified/advance cfg project-id (ct/now)))
 
 (defn- import-package
   [cfg version]
@@ -143,36 +162,30 @@
   [cfg context params input]
   (let [job-id     (:id context)
         profile-id (:profile-id context)
-        project-id (:project-id params)]
-    (db/tx-run!
-     cfg
-     (fn [tx-cfg]
-       (let [project (projects/get-project-for-update tx-cfg project-id)
-             _       (when job-id (bfj/check-active tx-cfg context))
-             _       (projects/check-edition-permissions! tx-cfg profile-id project-id)
-             team    (teams/get-team tx-cfg :profile-id profile-id :project-id project-id)]
-         (when (and (:team-id params) (not= (:team-id params) (:team-id project)))
-           (ex/raise :type :validation
-                     :code :import-team-changed
-                     :hint "the destination project changed teams"))
-         (let [import-cfg (bfc/import-cfg tx-cfg {:profile-id profile-id
-                                                  :project-id project-id
-                                                  :team       team
-                                                  :name       (:name params)
-                                                  :input      input})
-               run        #(import-package % (:version params))
-               result     (if job-id
-                            (bfj/run (bfj/check-active import-cfg context) context run)
-                            (run import-cfg))
-               result     (-> result
-                              (assoc :name (:name params) :version (:version params))
-                              (check-result))]
-           ;; Progress writes use another connection. Lock the job only once
-           ;; the core is done reporting them.
-           (when job-id
-             (jobs/protect-attempt tx-cfg job-id))
-           (touch-project tx-cfg project-id)
-           {:team team :result result}))))))
+        project-id (:project-id params)
+        project    (projects/get-project-for-update cfg project-id)
+        _          (when job-id (bfj/check-active cfg context))
+        _          (projects/check-edition-permissions! cfg profile-id project-id)
+        team       (teams/get-team cfg :profile-id profile-id :project-id project-id)]
+    (bfc/check-import-team (:team-id params) (:team-id project))
+    (let [import-cfg (bfc/import-cfg cfg {:profile-id profile-id
+                                          :project-id project-id
+                                          :team       team
+                                          :name       (:name params)
+                                          :input      input})
+          run        #(import-package % (:version params))
+          result     (if job-id
+                       (bfj/run (bfj/check-active import-cfg context) context run)
+                       (run import-cfg))
+          result     (-> result
+                         (assoc :name (:name params) :version (:version params))
+                         (check-result))]
+      ;; Progress writes use another connection. Lock the job only once
+      ;; the core is done reporting them.
+      (when job-id
+        (jobs/protect-attempt cfg job-id))
+      (touch-project cfg project-id)
+      {:team team :result result})))
 
 (defn- submit-import-event
   "Submit the `import-binfile` audit event with the outcome of the job.
@@ -194,9 +207,11 @@
                           :status       status}
                    (= status "completed")
                    (assoc :file-ids file-ids :file-count (count file-ids)))]
+    (when-not (:profile-id job)
+      (js/release-terminal-input cfg job))
     (audit/submit cfg {:type             "command"
                        :name             "import-binfile"
-                       :profile-id       (:profile-id job)
+                       :profile-id       (or (:profile-id job) uuid/zero)
                        :props            (d/without-nils props)
                        :context          {:triggered-by "import-binfile-job"}
                        ::webhooks/event? true})))
@@ -307,22 +322,30 @@
 
   A current attempt releases its legacy resource after the run. An upload
   session is consumed in a separate transaction before parsing; its chunks
-  remain eligible for the normal upload GC. Both paths delete the local copy."
+  remain eligible for normal upload GC. Owner lock contention before either
+  input is loaded leaves it available for retry. Both paths delete the local
+  copy."
   [cfg context params]
-  (let [[input params] (if (:upload-id params)
-                         (prepare-upload cfg context params)
-                         [(js/load-input cfg context) params])]
-
+  (let [input (volatile! nil)]
     (try
-      (let [{:keys [team result]} (import-files cfg context params input)]
-
-        (submit-file-created-events cfg context team (:file-ids result))
+      (let [{:keys [team result]}
+            (db/tx-run! (db/own-transaction cfg)
+                        (fn [tx-cfg]
+                          (bfc/set-transaction-idle-timeout tx-cfg)
+                          (when (:id context)
+                            (lock-job-owner tx-cfg context))
+                          (let [[path params] (if (:upload-id params)
+                                                (prepare-upload (db/own-transaction cfg) context params)
+                                                [(js/load-input cfg context) params])]
+                            (vreset! input path)
+                            (import-files tx-cfg context params path))))]
+        (submit-file-created-events (db/own-transaction cfg) context team (:file-ids result))
         result)
-
       (finally
-        (fs/delete input)
-        (when-not (:upload-id params)
-          (js/release-input cfg context))))))
+        (when @input
+          (fs/delete @input)
+          (when-not (:upload-id params)
+            (js/release-input cfg context)))))))
 
 (defmethod ig/assert-key ::job-def
   [_ params]
@@ -338,7 +361,11 @@
    ::jobs/schema        schema:params
    ::jobs/handler       (fn [context params]
                           (execute-import cfg context params))
-   ::jobs/on-terminal   submit-import-event
+   ::jobs/on-terminal   (fn [tx-cfg job]
+                          (submit-import-event (cond-> tx-cfg
+                                                 (::sto/storage cfg)
+                                                 (assoc ::sto/storage (::sto/storage cfg)))
+                                               job))
    ::jobs/decoder       (sm/decoder schema:params sm/json-transformer)
    ::jobs/validator     (sm/validator schema:params)
    ;; The resolution is keyed by file id: without the result schema the

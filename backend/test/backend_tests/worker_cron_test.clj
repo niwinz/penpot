@@ -10,7 +10,10 @@
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
+   [app.features.library-purge :as libraries]
+   [app.features.profile-purge :as profile-purge]
    [app.jobs :as jobs]
+   [app.main :as main]
    [app.util.cron :as ucron]
    [app.worker.cron :as cron]
    [backend-tests.helpers :as th]
@@ -59,11 +62,99 @@
     :cron "0 0 * * *"
     :props {:min-age 3600000}}])
 
+(t/deftest purge-schedulers-use-hourly-dedupe
+  (with-redefs [libraries/file-jobs-enabled? (constantly true)
+                libraries/project-jobs-enabled? (constantly true)
+                libraries/team-jobs-enabled? (constantly true)
+                profile-purge/jobs-enabled? (constantly true)]
+    (let [entries (main/worker-cron-entries)
+          names   #{:purge-file-scheduler :purge-project-scheduler
+                    :purge-team-scheduler :purge-profile-scheduler}
+          purge   (filter #(names (:job %)) entries)]
+      (t/is (= names (set (map :job purge))))
+      (t/is (= 4 (count purge)))
+      (t/is (every? #(= "0 0 * * * ?" (str (:cron %))) purge))
+      (t/is (every? ::jobs/dedupe purge))
+      (t/is (not-any? ::jobs/dedupe (remove #(names (:job %)) entries)))
+      (t/is (= "0 20 0 * * ?"
+               (str (:cron (first (filter #(= :purge-team-font-variant-scheduler (:job %)) entries))))))
+      (t/is (not-any? #{:file-purge-scheduler :project-purge-scheduler :team-purge-scheduler
+                        :profile-purge-scheduler :font-variant-purge-scheduler :purge-continuation}
+                      (map :job entries))))))
+
+(t/deftest cron-startup-leaves-retired-purge-schedules-and-history-inert
+  (let [retired #{"file-purge-scheduler" "project-purge-scheduler" "team-purge-scheduler"
+                  "profile-purge-scheduler" "font-variant-purge-scheduler" "purge-continuation"}
+        planned (atom #{})]
+    (db/tx-run! (assoc (make-cfg) ::db/rollback true)
+                (fn [cfg]
+                  (doseq [id retired]
+                    (db/insert! cfg :scheduled-task {:id id :cron-expr "0 * * * * ?"})
+                    (db/insert! cfg :scheduled-task-history {:task-id id}))
+                  (with-redefs-fn {#'cron/schedule-cron-task (fn [_ {:keys [id]}] (swap! planned conj id))}
+                    (fn []
+                      (with-open [^java.lang.AutoCloseable _
+                                  (ig/init-key :app.worker/cron
+                                               (assoc cfg :app.worker/entries (main/worker-cron-entries)))]
+                        (t/is (every? @planned ["purge-file-scheduler" "purge-project-scheduler" "purge-team-scheduler"
+                                                "purge-profile-scheduler" "purge-team-font-variant-scheduler"]))
+                        (t/is (not-any? @planned retired))
+                        (t/is (every? #(db/get* cfg :scheduled-task {:id %}) retired))
+                        (t/is (every? #(db/get* cfg :scheduled-task-history {:task-id %}) retired)))))))))
+
+(defn- assert-dedupe-allows-state
+  [status]
+  (let [cfg      (make-cfg)
+        entry    (assoc (first (get-cron-entries)) ::jobs/dedupe true)
+        first-id (cron/submit-cron-job cfg entry)]
+    (t/is (some? first-id))
+    (t/is (nil? (cron/submit-cron-job cfg entry)))
+    (th/db-update! :job {:status status} {:id first-id})
+    (t/is (some? (cron/submit-cron-job cfg entry)))
+    (t/is (nil? (cron/submit-cron-job cfg entry)))))
+
+(t/deftest dedupe-allows-overlap-with-scheduled
+  (assert-dedupe-allows-state "scheduled"))
+
+(t/deftest dedupe-allows-overlap-with-running
+  (assert-dedupe-allows-state "running"))
+
+(t/deftest dedupe-allows-overlap-with-retry
+  (assert-dedupe-allows-state "retry"))
+
+(t/deftest dedupe-does-not-exclude-existing-exclusive-job
+  (let [cfg       (make-cfg)
+        entry     (first (get-cron-entries))
+        old-id    (cron/submit-cron-job cfg entry)
+        new-id    (cron/submit-cron-job cfg (assoc entry ::jobs/dedupe true))]
+    (t/is (some? old-id))
+    (t/is (some? new-id))
+    (t/is (not= old-id new-id))))
+
+(defn- assert-default-excludes-state
+  [status]
+  (let [cfg   (make-cfg)
+        entry (first (get-cron-entries))
+        id    (cron/submit-cron-job cfg entry)]
+    (t/is (some? id))
+    (th/db-update! :job {:status status} {:id id})
+    (t/is (nil? (cron/submit-cron-job cfg entry)))))
+
+(t/deftest default-excludes-scheduled
+  (assert-default-excludes-state "scheduled"))
+
+(t/deftest default-excludes-running
+  (assert-default-excludes-state "running"))
+
+(t/deftest default-excludes-retry
+  (assert-default-excludes-state "retry"))
+
 (t/deftest cron-component-init-registers-and-schedules-entries
   (let [defs    (get th/*system* :app.jobs/defs)
         entries [{:id   :test-cron-init
                   :job :session-gc
-                  :cron (ucron/cron "0 0 0 * * ?")}]
+                  :cron (ucron/cron "0 0 0 * * ?")
+                  ::jobs/dedupe true}]
         inst    (ig/init-key :app.worker/cron
                              {:app.worker/entries entries
                               ::jobs/defs         defs

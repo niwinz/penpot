@@ -6,6 +6,7 @@
 
 (ns backend-tests.jobs-metrics-test
   (:require
+   [app.common.time :as ct]
    [app.config :as cf]
    [app.db :as db]
    [app.jobs :as jobs]
@@ -122,6 +123,24 @@
 (defn- claim
   [cfg queue]
   (jobs/claim-next cfg {:tenant (cf/get :tenant) :queue queue}))
+
+(t/deftest waiting-children-metrics-follow-the-commit-of-the-reschedule
+  (let [metrics (make-metrics)
+        cfg     {::jobs/defs (echo-defs) ::db/pool th/*pool* ::mtx/metrics metrics}
+        job-id  (jobs/submit cfg {::jobs/name :echo ::jobs/replay-safe true ::jobs/params {}})
+        attempt (claim cfg :default)
+        cfg     (assoc cfg ::jobs/attempt-token (:attempt-token attempt))
+        wait    (fn [tx-cfg]
+                  (jobs/reschedule-with-write tx-cfg job-id (ct/duration "30s"))
+                  (t/is (= 0.0 (counter-value metrics :jobs-retries ["echo" "waiting-children"])))
+                  (t/is (= 1.0 (counter-value metrics :jobs-events-total []))))]
+    (db/tx-run! (assoc cfg ::db/rollback true) wait)
+    (t/is (= 0.0 (counter-value metrics :jobs-retries ["echo" "waiting-children"])))
+    (t/is (= 1.0 (counter-value metrics :jobs-events-total [])))
+    (db/tx-run! cfg wait)
+    (t/is (= 1.0 (counter-value metrics :jobs-retries ["echo" "waiting-children"])))
+    (t/is (= 2.0 (counter-value metrics :jobs-events-total [])))
+    (t/is (= 0.0 (histogram-count metrics :jobs-total-timing ["echo" "completed"])))))
 
 (t/deftest submit-and-terminal-writers-record-production-events
   (let [metrics (make-metrics)
