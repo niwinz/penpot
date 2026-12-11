@@ -190,8 +190,7 @@
         cfg          (mk-cfg {:defs (::jobs/defs th/*system*)})]
     (try
       (doseq [[name params] [["file-gc-scheduler" {:min-age "1h"}]
-                             ["file-gc" {:file-id (uuid/next) :revn 0}]
-                             ["objects-gc" {:skip-delay true}]]]
+                             ["file-gc" {:file-id (uuid/next) :revn 0}]]]
         (t/testing name
           (let [job-id (mk-job {:name name :params params
                                 :status "scheduled" :scheduled-at scheduled-at})]
@@ -511,6 +510,21 @@
         (t/is (= 0 (:retry-num row)))
         (t/is (nil? (:completed-at row)))
         (t/is (= "not-found" (:ex-type (:error row))))))))
+
+(t/deftest runner-rejects-pending-retired-deletion-job
+  (let [scheduled-at (ct/truncate (ct/now) :millisecond)
+        job-id       (mk-job {:name "delete-object"
+                              :scheduled-at scheduled-at
+                              :params {:object "file" :id (str (uuid/next))}})
+        defs         (jobs/get-defs th/*system*)]
+    (t/is (not (contains? defs :delete-object)))
+    (push-payload job-id scheduled-at)
+    (run-one (mk-cfg {:defs defs}))
+    (let [row (get-row job-id)]
+      (t/is (= "failed" (:status row)))
+      (t/is (= 0 (:retry-num row)))
+      (t/is (= "not-found" (:ex-type (:error row))))
+      (t/is (= :no-job-definition (:code (:error row)))))))
 
 (t/deftest runner-schema-violation-fails-fast-without-retry
   (let [scheduled-at (ct/truncate (ct/now) :millisecond)
