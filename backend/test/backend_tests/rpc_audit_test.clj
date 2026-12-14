@@ -6,6 +6,7 @@
 
 (ns backend-tests.rpc-audit-test
   (:require
+   [app.binfile.common :as bfc]
    [app.common.pprint :as pp]
    [app.common.time :as ct]
    [app.common.transit :as transit]
@@ -13,6 +14,9 @@
    [app.config :as cf]
    [app.db :as db]
    [app.http.client :as http]
+   [app.http.errors :as errors]
+   [app.http.middleware :as mw]
+   [app.http.session :as-alias session]
    [app.jobs :as-alias jobs]
    [app.loggers.audit :as audit]
    [app.loggers.database :as logdb]
@@ -21,10 +25,11 @@
    [app.main :as main]
    [app.metrics :as mtx]
    [app.metrics.definition :as-alias mdef]
-   [app.rpc :as-alias rpc]
+   [app.rpc :as rpc]
    [app.rpc.climit :as climit]
    [app.rpc.commands.audit :as cmd-audit]
    [app.util.json :as json]
+   [app.util.pointer-map :as pmap]
    [app.util.services :as sv]
    [backend-tests.helpers :as th]
    [clojure.string :as str]
@@ -32,7 +37,8 @@
    [integrant.core :as ig]
    [mockery.core :refer [with-mocks]]
    [promesa.exec.csp :as sp]
-   [yetti.request])
+   [yetti.request]
+   [yetti.response :as yres])
   (:import
    io.prometheus.client.Collector$MetricFamilySamples
    io.prometheus.client.CollectorRegistry
@@ -47,6 +53,114 @@
   (cond-> row
     (db/pgobject? props) (assoc :props (db/decode-transit-pgobject props))
     (db/pgobject? context) (assoc :context (db/decode-transit-pgobject context))))
+
+(def ^:private submit-audit audit/submit)
+
+(defn- get-rpc
+  [method profile-id params headers]
+  (let [handler (mw/wrap-errors (rpc/make-rpc-handler (:app.rpc/methods th/*system*)) errors/handle)
+        request (assoc (th/make-dummy-request :headers headers)
+                       :path-params {:method-name (name method)}
+                       :params params
+                       ::session/profile-id profile-id)]
+    (with-redefs [audit/submit submit-audit]
+      (handler request))))
+
+(defn- create-file-as-owner
+  []
+  (let [owner (th/create-profile* 1 {:is-active true})
+        file  (th/create-file* 1 {:profile-id (:id owner)
+                                  :project-id (:default-project-id owner)})]
+    [(:id owner) (:id file)]))
+
+(defn- get-backend-events
+  []
+  (mapv decode-row (th/db-exec! ["SELECT * FROM audit_log WHERE source = 'backend' ORDER BY seq"])))
+
+(t/deftest get-file-audits-that-it-served-the-payload
+  (let [[profile-id file-id] (create-file-as-owner)
+        response             (get-rpc :get-file profile-id {:id file-id :payload-served false} {})
+        events               (get-backend-events)]
+    (t/is (= 200 (::yres/status response)))
+    (t/is (string? (get-in response [::yres/headers "etag"])))
+    (t/is (= file-id (get-in response [::yres/body :id])))
+    (t/is (map? (get-in response [::yres/body :data])))
+    (t/is (not (contains? (::yres/body response) :payload-served)))
+    (t/is (= [{:name "get-file"
+               :profile-id profile-id
+               :props {:id file-id :payload-served true}}]
+             (mapv #(select-keys % [:name :profile-id :props]) events)))))
+
+(t/deftest get-file-audits-a-conditional-response-without-a-payload
+  (let [[profile-id file-id] (create-file-as-owner)
+        initial              (get-rpc :get-file profile-id {:id file-id} {})
+        etag                 (get-in initial [::yres/headers "etag"])
+        response             (get-rpc :get-file profile-id {:id file-id :payload-served true}
+                                      {"if-none-match" etag})
+        events               (get-backend-events)]
+    (t/is (= 200 (::yres/status initial)))
+    (t/is (string? etag))
+    (t/is (= {::yres/status 304} response))
+    (t/is (= ["get-file" "get-file"] (mapv :name events)))
+    (t/is (= [{:id file-id :payload-served true}
+              {:id file-id :payload-served false}]
+             (mapv :props events)))
+    (t/is (every? #(not (contains? (:context %) :fragment-gc-needed)) events))))
+
+(t/deftest get-file-with-a-mismatched-etag-audits-that-it-served-the-payload
+  (let [[profile-id file-id] (create-file-as-owner)
+        stale                "W/\"different\""
+        response             (get-rpc :get-file profile-id {:id file-id} {"if-none-match" stale})
+        etag                 (get-in response [::yres/headers "etag"])
+        events               (get-backend-events)]
+    (t/is (= 200 (::yres/status response)))
+    (t/is (string? etag))
+    (t/is (not= stale etag))
+    (t/is (map? (get-in response [::yres/body :data])))
+    (t/is (= ["get-file"] (mapv :name events)))
+    (t/is (= [{:id file-id :payload-served true}] (mapv :props events)))))
+
+(t/deftest get-file-fragment-audits-a-payload-served-through-an-anonymous-share-link
+  (th/with-audit-config (conj cf/flags :feature-fdata-pointer-map)
+    (let [[profile-id file-id] (create-file-as-owner)
+          data                 (:data (bfc/get-file th/*system* file-id))
+          page-id              (first (:pages data))
+          fragment-id          (pmap/get-id (get-in data [:pages-index page-id]))
+          share                (th/command! {::th/type :create-share-link
+                                             ::rpc/profile-id profile-id
+                                             :file-id file-id
+                                             :pages #{page-id}
+                                             :who-comment "team"
+                                             :who-inspect "all"})
+          share-id             (get-in share [:result :id])
+          params               {:file-id file-id :fragment-id fragment-id :payload-served false}
+          denied               (get-rpc :get-file-fragment nil params {})
+          response             (get-rpc :get-file-fragment nil (assoc params :share-id share-id) {})
+          events               (get-backend-events)]
+      (t/is (th/success? share))
+      (t/is (= 404 (::yres/status denied)))
+      (t/is (= 200 (::yres/status response)))
+      (t/is (= "max-age=604800" (get-in response [::yres/headers "cache-control"])))
+      (t/is (= #{:id :file-id :created-at :data} (set (keys (::yres/body response)))))
+      (t/is (= page-id (get-in response [::yres/body :data :id])))
+      (t/is (= [{:name "get-file-fragment"
+                 :profile-id uuid/zero
+                 :props {:file-id file-id
+                         :fragment-id fragment-id
+                         :share-id share-id
+                         :payload-served true}}]
+               (mapv #(select-keys % [:name :profile-id :props]) events))))))
+
+(t/deftest other-rpcs-do-not-audit-a-client-supplied-payload-served-prop
+  (let [[_ file-id] (create-file-as-owner)
+        response    (get-rpc :get-file-info nil {:id file-id
+                                                 :payload-served true
+                                                 :payloadServed true
+                                                 ::audit/payload-served true} {})
+        events      (get-backend-events)]
+    (t/is (= 200 (::yres/status response)))
+    (t/is (= ["get-file-info"] (mapv :name events)))
+    (t/is (= [{:id file-id}] (mapv :props events)))))
 
 (def http-request
   (reify

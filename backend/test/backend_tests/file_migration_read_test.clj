@@ -150,7 +150,10 @@
         (t/is (= modified (:modified-at (th/db-get :file {:id file-id}))))
         (t/is (not (contains? result :fragment-gc-needed)))
         (t/is (not (contains? result ::bfc/fragment-gc-needed)))
-        (t/is (= [true] (mapv #(get-in % [:context :fragment-gc-needed]) (get-read-events))))
+        (let [[event :as events] (get-read-events)]
+          (t/is (= 1 (count events)))
+          (t/is (true? (get-in event [:context :fragment-gc-needed])))
+          (t/is (true? (get-in event [:props :payload-served]))))
 
         (consume-file-events)
         (t/is (some? (get-pending-check file-id)))

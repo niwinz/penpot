@@ -151,7 +151,9 @@
     :password
     :old-password
     :token
-    :client-secret})
+    :client-secret
+    :payload-served
+    :payloadServed})
 
 (defn extract-utm-params
   "Extracts additional data from params and namespace them under
@@ -596,9 +598,17 @@
                              (str module "-" sname)
                              sname)))
 
-        props        (-> (or (::replace-props resultm)
-                             (merge params (::props resultm)))
-                         (clean-props))
+        served       (::payload-served resultm)
+        props        (clean-props (or (::replace-props resultm)
+                                      (merge params (::props resultm))))
+
+        ;; Only these reads report whether they prepared a payload. The
+        ;; normal props projection above cannot supply this server-owned value.
+        props        (cond-> props
+                       (and (= module "main")
+                            (contains? #{"get-file" "get-file-fragment"} (::sv/name mdata))
+                            (boolean? served))
+                       (assoc :payload-served served))
 
         ;; Resolve the team locally when the event carries a project or file
         ;; id, so the consumers do not need to join production tables.

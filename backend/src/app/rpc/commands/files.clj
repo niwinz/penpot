@@ -244,7 +244,9 @@
           (vary-meta file #(-> %
                                (dissoc ::bfc/fragment-gc-needed)
                                (assoc-in [::audit/context :fragment-gc-needed] true)))
-          file)))))
+          file)
+
+        (rph/assoc-meta file ::audit/payload-served true)))))
 
 ;; --- COMMAND QUERY: get-file-fragment (by id)
 
@@ -333,6 +335,7 @@
                                  (get-share-link-fragment cfg where (:pages perms))
                                  (db/get cfg :file-data where))]
                      (-> (resolve-file-fragment cfg row)
+                         (rph/assoc-meta ::audit/payload-served true)
                          (rph/with-http-cache long-cache-duration)))))))
 
 ;; --- COMMAND QUERY: get-project-files

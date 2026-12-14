@@ -25,6 +25,7 @@
   "
   (:require
    [app.common.logging :as l]
+   [app.loggers.audit :as-alias audit]
    [app.rpc.helpers :as rph]
    [app.util.services :as-alias sv]
    [buddy.core.codecs :as bc]
@@ -58,7 +59,7 @@
                 key'   (when (some? object)
                          (->> object (key-fn params) (fmt-key)))]
             (if (and (some? key) (= key key'))
-              (fn [_] {::yres/status 304})
+              (rph/assoc-meta (fn [_] {::yres/status 304}) ::audit/payload-served false)
               (let [params (if (some? object)
                              (assoc params ::object object)
                              params)
