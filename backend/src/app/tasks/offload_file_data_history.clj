@@ -30,8 +30,7 @@
          JOIN file AS f ON f.id = d.file_id
          JOIN project AS p ON p.id = f.project_id
          JOIN team AS t ON t.id = p.team_id
-        WHERE d.file_id = ?
-          AND f.deleted_at IS NULL AND p.deleted_at IS NULL AND t.deleted_at IS NULL
+        WHERE f.deleted_at IS NULL AND p.deleted_at IS NULL AND t.deleted_at IS NULL
           AND NOT EXISTS (" deletion/sql:profile-root-hidden-teams " AND owner.team_id = t.id)
           AND ((d.type = 'snapshot' AND c.kind = " changes/snapshot-kind ")
             OR (d.type = 'revision' AND c.kind = " changes/revision-kind "))
@@ -40,11 +39,22 @@
           AND d.created_at <= statement_timestamp() - interval '1 hour'
           AND (c.deleted_at IS NULL OR c.deleted_at > statement_timestamp())"))
 
-(def ^:private sql:get-candidates
+(def ^:private sql:select-candidates
   (str "SELECT d.file_id, d.id, d.type, octet_length(d.data) AS size,
                d.xmin::text AS row_xid, d.ctid::text AS row_tid"
-       sql:eligible-history
-       " ORDER BY d.created_at, d.id LIMIT ?"))
+       sql:eligible-history " AND d.file_id = ?"))
+
+(def ^:private sql:get-candidates
+  (str sql:select-candidates " ORDER BY d.created_at, d.id LIMIT ?"))
+
+(def ^:private sql:get-candidate
+  (str sql:select-candidates " AND d.id = ?"))
+
+(defn plan-candidates
+  "Stream eligible history by payload key in the admission transaction."
+  [cfg]
+  (db/plan cfg [(str "SELECT d.file_id, d.id AS file_data_id" sql:eligible-history
+                     " ORDER BY d.file_id, d.id")]))
 
 (def ^:private sql:payload-version
   " FROM file_data WHERE file_id = ? AND id = ? AND xmin = ?::xid AND ctid = ?::tid")
@@ -60,7 +70,7 @@
   (str "SELECT id" sql:payload-version " FOR NO KEY UPDATE SKIP LOCKED"))
 
 (def ^:private sql:still-eligible
-  (str "SELECT d.id" sql:eligible-history " AND d.id = ?"))
+  (str "SELECT d.id" sql:eligible-history " AND d.file_id = ? AND d.id = ?"))
 
 (defn- get-batch
   [cfg file-id]
@@ -123,10 +133,13 @@
           {:error cause})))))
 
 (defn- move-batch
-  [cfg file-id]
+  [cfg {:keys [file-id file-data-id]}]
   ;; Keep only upload IDs and tuple metadata between stages. A failed
   ;; payload does not undo other attachments or disappear from eligibility.
-  (let [staged    (mapv (partial attempt (partial upload cfg)) (get-batch cfg file-id))
+  (let [rows      (if file-data-id
+                    (some-> (db/exec-one! cfg [sql:get-candidate file-id file-data-id]) vector)
+                    (get-batch cfg file-id))
+        staged    (mapv (partial attempt (partial upload cfg)) rows)
         published (mapv (partial attempt (partial publish cfg)) (keep :row staged))]
     (when-let [error (or (some :error staged) (some :error published))]
       (throw error))
@@ -135,11 +148,11 @@
        :bytes (transduce (map :size) + 0 moved)})))
 
 (defn- execute
-  [cfg {:keys [file-id]}]
+  [cfg params]
   (let [tpoint (ct/tpoint)]
     (try
       (let [result (if (contains? cf/flags :tiered-file-data-storage)
-                     (move-batch cfg file-id)
+                     (move-batch cfg params)
                      {:offloaded 0 :bytes 0})]
         (metrics/record-offload-duration cfg (if (pos? (:offloaded result)) :ok :skip)
                                          (inst-ms (tpoint)))
@@ -149,7 +162,9 @@
         (throw cause)))))
 
 (def ^:private schema:params
-  [:map {:closed true} [:file-id ::sm/uuid]])
+  [:map {:closed true}
+   [:file-id ::sm/uuid]
+   [:file-data-id {:optional true} ::sm/uuid]])
 
 (def ^:private valid-config?
   (sm/validator [:map ::db/pool ::sto/storage ::mtx/metrics]))

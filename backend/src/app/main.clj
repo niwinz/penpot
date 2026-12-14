@@ -686,6 +686,7 @@
     :index-file-data-refs  (ig/ref :app.tasks.index-file-data-refs/job-def)
     :offload-file-data     (ig/ref :app.tasks.offload-file-data/job-def)
     :offload-file-data-history (ig/ref :app.tasks.offload-file-data-history/job-def)
+    :offload-file-data-history-scheduler (ig/ref :app.tasks.offload-file-data-history-scheduler/job-def)
     :file-snapshots-gc     (ig/ref :app.tasks.file-snapshots-gc/job-def)
     :purge-file-snapshot   (ig/ref :app.tasks.purge-file-snapshot/job-def)
     :project-modified      (ig/ref :app.tasks.project-modified/job-def)
@@ -761,6 +762,10 @@
    :app.tasks.offload-file-data-history/job-def
    {::db/pool     (ig/ref ::db/pool)
     ::sto/storage (ig/ref ::sto/storage)
+    ::mtx/metrics (ig/ref ::mtx/metrics)}
+
+   :app.tasks.offload-file-data-history-scheduler/job-def
+   {::db/pool     (ig/ref ::db/pool)
     ::mtx/metrics (ig/ref ::mtx/metrics)}
 
    :app.tasks.file-snapshots-gc/job-def
@@ -1020,6 +1025,11 @@
            {:cron #penpot/cron "0 20 * * * ?" ;; hourly
             :job :file-data-refs-scheduler})
 
+         (when (contains? cf/flags :tiered-file-data-storage)
+           {:cron #penpot/cron "0 35 3 * * ?" ;; daily
+            :job :offload-file-data-history-scheduler
+            :replay-safe true})
+
          {:cron #penpot/cron "0 10 0 * * ?" ;; daily
           :job :file-assets-gc}
 
@@ -1135,6 +1145,16 @@
     ::wrk/queue       :cron
     ::wrk/tenant      (cf/get :tenant)
     ::migrations      (ig/ref :app.migrations/migrations)
+    ::jobs/defs       (ig/ref ::jobs/defs)
+    ::mtx/metrics     (ig/ref ::mtx/metrics)
+    ::db/pool         (ig/ref ::db/pool)
+    ::mbus/msgbus     (ig/ref ::mbus/msgbus)
+    ::objects-gc-retirement (ig/ref :app.tasks.objects-gc-retirement/retirement)}
+
+   [::file-data-tiering ::wrk/runner]
+   {::wrk/parallelism 1
+    ::wrk/queue       :file-data-tiering
+    ::wrk/tenant      (cf/get :tenant)
     ::jobs/defs       (ig/ref ::jobs/defs)
     ::mtx/metrics     (ig/ref ::mtx/metrics)
     ::db/pool         (ig/ref ::db/pool)

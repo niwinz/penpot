@@ -1034,7 +1034,7 @@ You can change the file data storage backend with `PENPOT_FILE_DATA_BACKEND` env
 
 The `legacy-db` value is still accepted as a **read-only** alias for the payloads written by versions before 2.11.0: the backend reads them, but it no longer writes file data there. **If you upgrade a deployment with `PENPOT_FILE_DATA_BACKEND=legacy-db`, remove the variable (or set it to `db`) before the upgrade**: the backend reads `legacy-db` as `db` and logs a warning, so saves keep working, but remove the variable anyway so the deployment does not claim a read-only backend.
 
-This also comes with an additional feature that allows offload the "inactive" files on file storage backend and leaves the database only for the active files. To enable it, you should use the `enable-tiered-file-data-storage` flag and `db` as file data storage backend.
+To move eligible snapshot and revision payloads from PostgreSQL to object storage while keeping new writes in PostgreSQL, enable `enable-tiered-file-data-storage` and use `db` as the write backend. The flag is off by default.
 
 ```bash
 # Backend
@@ -1042,7 +1042,9 @@ PENPOT_FLAGS: [...] enable-tiered-file-data-storage
 PENPOT_FILE_DATA_BACKEND: db
 ```
 
-Once enabled, the offload job handles one file per run in a single transaction. It skips locked or deleted files and selects only payload rows stored in PostgreSQL with no deletion deadline on `file_data`. A system snapshot can still have a deadline on `file_change`. If a selected row changes or disappears before offload can attach the upload, the job leaves that row alone and storage GC can reclaim the unused upload. If storage GC marks the upload first, offload keeps the PostgreSQL copy.
+Once enabled, the daily scheduler can admit canonical history at least one hour after creation, including history of recently edited files. It skips expired snapshots and files in a deleted hierarchy. It does not move the current file or its fragments, and it does not change any retention deadlines. Jobs move each payload separately and recheck its eligibility before replacing the PostgreSQL copy. If a selected row changes or disappears, or storage GC marks the upload first, the job does not attach the upload.
+
+The scheduler can admit every eligible payload in its first pass. Check expected load and storage capacity before upgrading with the flag already enabled, or leave it off until the environment is ready. Turning it off stops new admissions and queued moves, not reads of payloads already moved.
 
 If a valid `file-data` storage object receives a touch after it is marked for deletion, `storage-gc-touched` clears the touch without changing the deletion deadline. It skips already marked objects from other buckets.
 
