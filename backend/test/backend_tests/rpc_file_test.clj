@@ -521,7 +521,7 @@
       ;; The deleted shape's fragment is pinned by the automatic
       ;; snapshot taken before the deletion, and its media is still
       ;; referenced there too: nothing is marked, nothing to purge.
-      (t/is (= {:processed 0} (th/run-task! :file-assets-gc)))
+      (t/is (= {:processed 0} (th/run-task! :purge-file-media-objects)))
 
       ;; Expire both snapshots; their payloads have no independent deadline.
       (th/db-exec! ["update file_change set deleted_at = now() where file_id = ? and kind = ?"
@@ -548,7 +548,7 @@
         ;; Orphaned page fragments remain until their future collector runs.
         (let [rows (th/db-query :file-data {:file-id (:id file) :type "fragment"})]
           (t/is (= 2 (count (filter :deleted-at rows)))))
-        (t/is (= {:processed 0} (th/run-task! :file-assets-gc)))
+        (t/is (= {:processed 0} (th/run-task! :purge-file-media-objects)))
 
         (let [rows (th/db-query :file-media-object {:file-id (:id file) :deleted-at nil})]
           (t/is (= #{(:id fmo1) (:id fmo2)} (into #{} (map :id) rows))))
@@ -714,7 +714,7 @@
       ;; snapshots taken before the deletion, and the media is still
       ;; referenced there too: nothing is marked, nothing to purge.
 
-      (t/is (= {:processed 0} (th/run-task! :file-assets-gc)))
+      (t/is (= {:processed 0} (th/run-task! :purge-file-media-objects)))
 
       ;; Drop the snapshots so only revision history names the media.
       (th/db-exec! ["DELETE FROM file_change WHERE file_id = ? AND kind = ?"
@@ -725,7 +725,7 @@
       ;; The marked fragments remain; the media is still retained.
       (let [rows (th/db-query :file-data {:file-id (:id file) :type "fragment"})]
         (t/is (= 2 (count (filter :deleted-at rows)))))
-      (t/is (= {:processed 0} (th/run-task! :file-assets-gc)))
+      (t/is (= {:processed 0} (th/run-task! :purge-file-media-objects)))
 
       (let [rows (th/db-query :file-data {:file-id (:id file)
                                           :type "fragment"

@@ -6,6 +6,7 @@
 
 (ns app.loggers.audit.consumers.file-change
   (:require
+   [app.config :as cf]
    [app.db :as db]
    [app.features.file-gc-pending :as pending]
    [app.loggers.audit.consumers :as consumers]
@@ -39,22 +40,31 @@
                (get-in (consumers/decode-row (select-keys row [:props])) [:props :id])))))
    (filter uuid?)))
 
-(def ^:private xf:purged-snapshot-file-ids
+(def ^:private xf:purged-snapshot-props
   (comp
    (filter #(and (= "worker" (:source %))
                  (= "action" (:type %))
                  (= "purge-file-snapshot" (:name %))))
    (map consumers/decode-row)
-   (map (comp :file-id :props))
-   (filter uuid?)))
+   (map :props)
+   (filter (comp uuid? :file-id))))
 
 (defn- process-chunk
   [cfg rows]
-  (let [ids (-> (into #{} xf:saved-file-ids rows)
-                (into xf:migrated-file-ids rows)
-                (into xf:purged-snapshot-file-ids rows))]
-    (doseq [file-id (sort ids)]
-      (pending/register-fragments cfg file-id))
+  (let [saved        (into #{} xf:saved-file-ids rows)
+        purges       (into [] xf:purged-snapshot-props rows)
+        fragment-ids (-> saved
+                         (into xf:migrated-file-ids rows)
+                         (into (map :file-id) purges))
+        media-ids    (when (contains? cf/flags :file-media-gc)
+                       (-> saved
+                           (into (map :file-id) purges)
+                           (into (comp (mapcat :media-file-ids) (filter uuid?)) purges)))]
+    (doseq [file-id (sort (into fragment-ids media-ids))]
+      (when (contains? fragment-ids file-id)
+        (pending/register-fragments cfg file-id))
+      (when (contains? media-ids file-id)
+        (pending/register-media cfg file-id)))
     {:processed (count rows)}))
 
 (def consumer

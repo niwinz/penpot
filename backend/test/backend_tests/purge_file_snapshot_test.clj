@@ -80,6 +80,22 @@
   [file-id id]
   (th/run-task! :purge-file-snapshot {:file-id file-id :snapshot-id id}))
 
+(t/deftest purge-reports-foreign-media-owners-from-complete-coverage
+  (th/with-audit-config #{:file-media-gc} [audit/submit submit-audit]
+    (let [profile   (th/create-profile* 1 {:is-active true})
+          file-id   (:id (create-file profile 1))
+          owner-id  (:id (create-file profile 2))
+          object-id (uuid/next)
+          id        (insert-snapshot file-id {})]
+      (th/db-insert! :storage-object {:id object-id :size 1 :backend "test"})
+      (let [image (th/create-file-media-object* {:file-id owner-id :media-id object-id})]
+        (insert-payload file-id id {:backend "db" :data (blob/encode {:media {(:id image) {}}})}))
+      (t/is (:indexed (th/run-task! :index-file-data-refs {:file-id file-id :file-data-id id})))
+      (purge-snapshot file-id id)
+      (t/is (= [{:file-id file-id :snapshot-id id :media-file-ids [owner-id]}]
+               (mapv :props (get-events))))
+      (t/is (nil? (get-coverage file-id id))))))
+
 (t/deftest manually-deleted-snapshot-keeps-its-payload-until-the-purge
   (let [profile (th/create-profile* 1 {:is-active true})
         file-id (:id (create-file profile 1))

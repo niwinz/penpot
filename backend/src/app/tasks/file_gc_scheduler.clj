@@ -19,22 +19,22 @@
      JOIN file AS f ON f.id = pending.file_id
      JOIN project AS p ON p.id = f.project_id
      JOIN team AS t ON t.id = p.team_id
-    WHERE pending.gc = 'fragments' AND pending.next_attempt_at <= now()
+    WHERE pending.gc = ? AND pending.next_attempt_at <= now()
       AND f.deleted_at IS NULL AND p.deleted_at IS NULL AND t.deleted_at IS NULL
     ORDER BY pending.next_attempt_at, pending.file_id")
 
-(defn- schedule-fragment-checks
-  [cfg]
+(defn- schedule-checks
+  [cfg gc job-name]
   (reduce (fn [_ {:keys [file-id team-id]}]
             (jobs/heartbeat cfg)
             (when-not (deletion-model/profile-root-hidden-team? cfg team-id)
-              (jobs/submit cfg {::jobs/name :file-fragments-gc
+              (jobs/submit cfg {::jobs/name job-name
                                 ::jobs/params {:file-id file-id}
                                 ::jobs/label (str file-id)
                                 ::jobs/skip-if-active true}))
             nil)
           nil
-          (db/plan cfg [sql:get-due-files] {:fetch-size 100})))
+          (db/plan cfg [sql:get-due-files gc] {:fetch-size 100})))
 
 (def ^:private schema:params [:map {:closed true}])
 
@@ -48,6 +48,8 @@
    ::jobs/schema    schema:params
    ::jobs/handler   (fn [_ _]
                       (when (contains? cf/flags :feature-fdata-pointer-map)
-                        (db/tx-run! cfg schedule-fragment-checks)))
+                        (db/tx-run! cfg schedule-checks "fragments" :file-fragments-gc))
+                      (when (contains? cf/flags :file-media-gc)
+                        (db/tx-run! cfg schedule-checks "media" :file-media-gc)))
    ::jobs/decoder   (sm/decoder schema:params sm/json-transformer)
    ::jobs/validator (sm/validator schema:params)})

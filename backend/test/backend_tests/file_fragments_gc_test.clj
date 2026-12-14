@@ -199,6 +199,8 @@
                                  :data (blob/encode {:commits [{:redo-changes []}]})})
       (cover th/*system* file-id file-id [])
       (cover th/*system* file-id snapshot-id [])
+      (th/db-exec-one! ["UPDATE file_data_refs SET media_complete = true WHERE file_id = ? AND file_data_id = ?"
+                        file-id snapshot-id])
       (t/is (= #{file-id snapshot-id}
                (into #{} (map :file-data-id) (th/db-query :file-data-refs {:file-id file-id}))))
       (save-check file-id "fragments")

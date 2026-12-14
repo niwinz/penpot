@@ -16,17 +16,6 @@
    [app.tasks.purge-storage :as storage]
    [integrant.core :as ig]))
 
-(def ^:private media-objects
-  {:table :file-media-object
-   :id-cols [[:id "uuid"]]
-   :scan-sql "SELECT id FROM file_media_object
-               WHERE deleted_at <= ?
-               ORDER BY deleted_at, id"
-   :lock-sql "SELECT id, file_id, media_id, thumbnail_id FROM file_media_object
-               WHERE id = ANY(?::uuid[]) AND deleted_at <= ?
-               ORDER BY id
-                 FOR UPDATE SKIP LOCKED"})
-
 (def ^:private file-thumbnails
   {:table :file-thumbnail
    :id-cols [[:file-id "uuid"] [:revn "int8"]]
@@ -74,8 +63,7 @@
                                                   (db/delete! conn table (get-id id-cols row)))))
                                          allowed)]
                     (storage/touch-released cfg
-                                            (into #{} (comp (mapcat (juxt :media-id :thumbnail-id))
-                                                            (remove nil?))
+                                            (into #{} (keep :media-id)
                                                   deleted))
                     (count deleted))))
     (catch Exception cause
@@ -102,8 +90,7 @@
   [cfg {:keys [chunk-size] :or {chunk-size 100}}]
   (let [cfg    (db/own-transaction cfg)
         cutoff (ct/now)]
-    {:processed (+ (purge-assets cfg cutoff chunk-size media-objects)
-                   (purge-assets cfg cutoff chunk-size file-thumbnails)
+    {:processed (+ (purge-assets cfg cutoff chunk-size file-thumbnails)
                    (purge-assets cfg cutoff chunk-size object-thumbnails))}))
 
 (def ^:private schema:params

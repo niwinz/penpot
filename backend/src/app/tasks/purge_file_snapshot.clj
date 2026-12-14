@@ -8,6 +8,7 @@
   (:require
    [app.common.schema :as sm]
    [app.common.time :as ct]
+   [app.config :as cf]
    [app.db :as db]
    [app.features.deletion-model :as deletion-model]
    [app.features.file-lifecycle :as lifecycle]
@@ -27,6 +28,15 @@
     WHERE file_id = ? AND id = ? AND type = 'snapshot'
     RETURNING storage_object_id")
 
+(def ^:private sql:get-media-file-ids
+  "SELECT DISTINCT m.file_id
+     FROM file_data_refs AS r
+     CROSS JOIN LATERAL unnest(r.media_ids) AS ref(id)
+     JOIN file_media_object AS m ON m.id = ref.id
+    WHERE r.file_id = ? AND r.file_data_id = ?
+      AND r.media_complete AND m.file_id <> r.file_id
+    ORDER BY m.file_id")
+
 (defn- lock-live-path
   [conn file-id]
   (try
@@ -45,11 +55,14 @@
       (let [{:keys [deleted-at]} (db/exec-one! conn [sql:lock-snapshot file-id snapshot-id])]
         (when (and deleted-at (ct/is-before-or-equal? deleted-at (ct/now)))
           ;; Keep the same lock order as pinning and the whole-file purge.
-          (db/delete! conn :file-change {:file-id file-id :id snapshot-id})
-          (let [{:keys [storage-object-id]} (db/exec-one! conn [sql:delete-snapshot-payload file-id snapshot-id])]
-            (purge/record-deletion cfg context :purge-file-snapshot "file-snapshots-gc"
-                                   {:file-id file-id :snapshot-id snapshot-id}
-                                   snapshot-id storage-object-id)))))))
+          (let [media-file-ids (when (contains? cf/flags :file-media-gc)
+                                 (mapv :file-id (db/exec! conn [sql:get-media-file-ids file-id snapshot-id])))]
+            (db/delete! conn :file-change {:file-id file-id :id snapshot-id})
+            (let [{:keys [storage-object-id]} (db/exec-one! conn [sql:delete-snapshot-payload file-id snapshot-id])]
+              (purge/record-deletion cfg context :purge-file-snapshot "file-snapshots-gc"
+                                     (cond-> {:file-id file-id :snapshot-id snapshot-id}
+                                       (seq media-file-ids) (assoc :media-file-ids media-file-ids))
+                                     snapshot-id storage-object-id))))))))
 
 (def ^:private schema:params
   [:map {:closed true}

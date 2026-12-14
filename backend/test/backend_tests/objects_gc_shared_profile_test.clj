@@ -88,7 +88,7 @@
         file  (create-file ctx 1)
         media (create-expired-media file)]
     (mark-owner ctx)
-    (t/is (= {:processed 1} (th/run-task! :file-assets-gc)))
+    (t/is (= {:processed 1} (th/run-task! :purge-file-media-objects)))
     (t/is (some? (get-row :file (:id file))))
     (t/is (nil? (get-row :file-media-object (:id media))))))
 
@@ -101,7 +101,7 @@
     (th/db-update! :file {:deleted-at (ct/in-past "1h")} {:id (:id file)})
     (th/db-update! :project {:deleted-at (ct/in-past "1h")} {:id (:id project)})
     (mark-owner ctx)
-    (t/is (= {:processed 1} (th/run-task! :file-assets-gc)))
+    (t/is (= {:processed 1} (th/run-task! :purge-file-media-objects)))
     (t/is (some? (get-row :file (:id file))))
     (t/is (some? (get-row :project (:id project))))
     (t/is (nil? (get-row :file-media-object (:id media))))

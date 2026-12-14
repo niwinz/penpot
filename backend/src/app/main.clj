@@ -678,6 +678,8 @@
     :process-webhook-event (ig/ref ::webhooks/process-webhook-event-job-def)
     :file-gc               (ig/ref :app.tasks.file-gc/job-def)
     :file-fragments-gc     (ig/ref :app.tasks.file-fragments-gc/job-def)
+    :file-media-gc         (ig/ref :app.tasks.file-media-gc/job-def)
+    :purge-file-media-objects (ig/ref :app.tasks.purge-file-media-objects/job-def)
     :file-fragment-purge-scheduler (ig/ref :app.tasks.file-fragment-purge-scheduler/job-def)
     :purge-fragment        (ig/ref :app.tasks.purge-fragment/job-def)
     :file-data-refs-scheduler (ig/ref :app.tasks.file-data-refs-scheduler/job-def)
@@ -770,6 +772,10 @@
    {::db/pool     (ig/ref ::db/pool)
     ::sto/storage (ig/ref ::sto/storage)
     ::mtx/metrics (ig/ref ::mtx/metrics)}
+
+   :app.tasks.purge-file-media-objects/job-def
+   {::db/pool     (ig/ref ::db/pool)
+    ::sto/storage (ig/ref ::sto/storage)}
 
    :app.tasks.upload-sessions-gc/job-def
    {::db/pool     (ig/ref ::db/pool)
@@ -871,6 +877,10 @@
 
    :app.tasks.file-fragments-gc/job-def
    {::db/pool (ig/ref ::db/pool)}
+
+   :app.tasks.file-media-gc/job-def
+   {::db/pool     (ig/ref ::db/pool)
+    ::sto/storage (ig/ref ::sto/storage)}
 
    :app.tasks.file-fragment-purge-scheduler/job-def
    {::db/pool     (ig/ref ::db/pool)
@@ -1006,6 +1016,9 @@
 
          {:cron #penpot/cron "0 10 0 * * ?" ;; daily
           :job :file-assets-gc}
+
+         {:cron #penpot/cron "0 10 0 * * ?" ;; daily
+          :job :purge-file-media-objects}
 
          {:cron #penpot/cron "0 15 0 * * ?" ;; daily
           :job :upload-sessions-gc}

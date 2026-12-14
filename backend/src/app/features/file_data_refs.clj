@@ -12,6 +12,7 @@
   "NOT EXISTS (
      SELECT 1 FROM file_data_refs r
       WHERE r.file_id = fd.file_id AND r.file_data_id = fd.id
+        AND (fd.type = 'main' OR r.media_complete IS NOT NULL)
    )")
 
 (def ^:private sql:indexable-source
@@ -25,14 +26,28 @@
         AND fd.file_id = ? AND fd.id = ?"))
 
 (def ^:private sql:insert-refs
-  "INSERT INTO file_data_refs (file_id, file_data_id, fragment_ids, media_ids)
-   VALUES (?, ?, ?::uuid[], ?::uuid[])
+  "INSERT INTO file_data_refs (file_id, file_data_id, fragment_ids, media_ids, media_complete)
+   VALUES (?, ?, ?::uuid[], ?::uuid[], ?)
    ON CONFLICT (file_id, file_data_id)")
 
 (def ^:private sql:set-main-refs
   (str sql:insert-refs "
         DO UPDATE SET fragment_ids = EXCLUDED.fragment_ids,
-                      media_ids = EXCLUDED.media_ids"))
+                      media_ids = EXCLUDED.media_ids,
+                      media_complete = NULL"))
+
+(def ^:private sql:publish-refs
+  ;; Recertify historical media without replacing fragment coverage.
+  ;; An incomplete read cannot disprove a previously observed reference.
+  (str sql:insert-refs "
+        DO UPDATE SET media_ids = CASE WHEN EXCLUDED.media_complete THEN EXCLUDED.media_ids
+                                   ELSE ARRAY(SELECT DISTINCT media_id
+                                                FROM unnest(file_data_refs.media_ids || EXCLUDED.media_ids)
+                                                  AS refs(media_id))
+                                  END,
+                      media_complete = EXCLUDED.media_complete
+        WHERE file_data_refs.media_complete IS NULL AND EXCLUDED.media_complete IS NOT NULL
+        RETURNING file_data_id"))
 
 (def ^:private sql:lock-source
   "SELECT id FROM file_data
@@ -40,7 +55,7 @@
     FOR SHARE")
 
 (defn get-source
-  "Read one uncovered payload and its tuple version without locking it."
+  "Read one uncovered or uncertified payload and its tuple version without locking it."
   [cfg file-id file-data-id]
   (db/exec-one! cfg [sql:get-source file-id file-data-id]))
 
@@ -49,7 +64,8 @@
   [{:keys [::db/conn]} file-id id fragment-ids]
   (db/exec-one! conn [sql:set-main-refs file-id id
                       (db/create-array conn "uuid" fragment-ids)
-                      (db/create-array conn "uuid" [])]))
+                      (db/create-array conn "uuid" [])
+                      nil]))
 
 (defn invalidate
   "Remove any previous result in the transaction that replaced its payload."
@@ -58,14 +74,15 @@
               {::db/return-keys false}))
 
 (defn publish
-  "Insert coverage only for the source version that was read.
+  "Insert or recertify coverage only for the source version that was read.
   The transaction keeps the source locked until the result commits."
-  [{:keys [::db/conn]} {:keys [file-id id row-xid row-tid]} {:keys [fragment-ids media-ids]}]
+  [{:keys [::db/conn]} {:keys [file-id id row-xid row-tid]} {:keys [fragment-ids media-ids media-complete]}]
   (when (db/exec-one! conn [sql:lock-source file-id id row-xid row-tid])
-    (db/exec-one! conn [(str sql:insert-refs " DO NOTHING RETURNING file_data_id")
+    (db/exec-one! conn [sql:publish-refs
                         file-id id
                         (db/create-array conn "uuid" fragment-ids)
-                        (db/create-array conn "uuid" media-ids)])))
+                        (db/create-array conn "uuid" media-ids)
+                        media-complete])))
 
 (def ^:private sql:plan-missing-keys
   (str "SELECT fd.file_id, fd.id AS file_data_id
@@ -73,6 +90,6 @@
         ORDER BY fd.file_id, fd.id"))
 
 (defn plan-missing-keys
-  "Stream uncovered keys in the same insertion order as manual admission."
+  "Stream uncovered or uncertified keys in the same insertion order as manual admission."
   [cfg]
   (db/plan cfg [sql:plan-missing-keys]))

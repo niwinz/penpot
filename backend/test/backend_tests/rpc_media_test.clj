@@ -8,6 +8,7 @@
   (:require
    [app.common.time :as ct]
    [app.common.uuid :as uuid]
+   [app.config :as cf]
    [app.db :as db]
    [app.http.client :as http]
    [app.media :as media]
@@ -83,6 +84,16 @@
              :path (th/tempfile "backend_tests/test_files/sample2.jpg")
              :mtype "image/jpeg"
              :size 7923}})
+
+(t/deftest a-successful-upload-registers-a-media-check-without-a-save
+  (let [profile (th/create-profile* 1)
+        file    (th/create-file* 1 {:profile-id (:id profile)
+                                    :project-id (:default-project-id profile)})
+        params  (assoc (media-upload-params profile file) ::th/type :upload-file-media-object)]
+    (binding [cf/flags (conj cf/flags :file-media-gc)]
+      (t/is (th/success? (th/multipart-command! params))))
+    (t/is (some? (th/db-get :file-gc-pending {:file-id (:id file) :gc "media"})))
+    (t/is (empty? (th/db-query :file-change {:file-id (:id file)})))))
 
 (t/deftest direct-upload-cannot-attach-media-after-file-deletion
   (let [profile (th/create-profile* 1)
@@ -1698,12 +1709,14 @@
         file2  (th/create-file* 2 {:profile-id (:id prof1)
                                    :project-id (:default-project-id prof1)
                                    :is-shared false})
+        _      (th/db-update! :file {:modified-at (ct/in-past "72h")} {:id (:id file2)})
         params {::th/type        :clone-file-media-object
                 ::rpc/profile-id (:id prof1)
                 :file-id         (:id file2)
                 :is-local        true
                 :id              (:id mobj)}
-        out    (th/command! params)]
+        out    (binding [cf/flags (conj cf/flags :file-media-gc)]
+                 (th/command! params))]
 
     (t/is (nil? (:error out)))
     (let [result (:result out)]
@@ -1711,7 +1724,10 @@
       (t/is (= (:name mobj) (:name result)))
       (t/is (= (:media-id mobj) (:media-id result)))
       (t/is (uuid? (:id result)))
-      (t/is (not= (:id mobj) (:id result))))))
+      (t/is (not= (:id mobj) (:id result)))
+      (let [pending (th/db-get :file-gc-pending {:file-id (:id file2) :gc "media"})]
+        (t/is (= (ct/plus (:created-at result) (cf/get-file-clean-delay))
+                 (:next-attempt-at pending)))))))
 
 (t/deftest clone-file-media-object-no-read-access
   (let [prof1  (th/create-profile* 1)

@@ -608,7 +608,13 @@
     :fn (mg/resource "app/migrations/sql/0180-reset-legacy-file-data-deletion-marks.sql")}
 
    {:name "0181-delete-ephemeral-file-revisions"
-    :fn (mg/resource "app/migrations/sql/0181-delete-ephemeral-file-revisions.sql")}])
+    :fn (mg/resource "app/migrations/sql/0181-delete-ephemeral-file-revisions.sql")}
+
+   {:name "0182-add-file-data-media-coverage"
+    :fn (mg/resource "app/migrations/sql/0182-add-file-data-media-coverage.sql")}
+
+   {:name "0183-add-file-media-gc-mark"
+    :fn (mg/resource "app/migrations/sql/0183-add-file-media-gc-mark.sql")}])
 
 (defn apply-migrations!
   [pool name migrations]

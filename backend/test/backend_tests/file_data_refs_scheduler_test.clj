@@ -101,6 +101,24 @@
                (into #{} (map (comp :file-data-id db/decode-json-pgobject :params)) queued))))
     (t/is (= [covered] (mapv :file-data-id (th/db-query :file-data-refs {:file-id file-id}))))))
 
+(t/deftest schedules-uncertified-history-but-not-partial-results-or-covered-main
+  (let [file-id  (create-file 1 (uuid/next))
+        snapshot (uuid/next)
+        revision (uuid/next)
+        partial  (uuid/next)
+        body     (blob/encode {:components (th/fragment-pointer file-id (uuid/next))})]
+    (insert-payload file-id snapshot "snapshot" (blob/encode {}))
+    (insert-payload file-id revision "revision" (blob/encode {:commits [{:redo-changes []}]}))
+    (insert-payload file-id partial "snapshot" body)
+    (doseq [id [snapshot revision]]
+      (th/db-exec! ["INSERT INTO file_data_refs (file_id, file_data_id, fragment_ids, media_ids)
+                     VALUES (?, ?, '{}'::uuid[], '{}'::uuid[])" file-id id]))
+    (t/is (:indexed (run-index file-id partial)))
+    (binding [cf/flags (conj cf/flags :file-data-refs-scheduler)]
+      (t/is (= {:scheduled 2} (run-scheduler))))
+    (t/is (= (set (map #(str file-id "/" %) [snapshot revision]))
+             (set (map :label (index-jobs (cf/get :tenant))))))))
+
 (t/deftest a-disabled-scheduler-job-does-not-admit-work
   (let [file-id (create-file 1 (uuid/next))
         id      (uuid/next)

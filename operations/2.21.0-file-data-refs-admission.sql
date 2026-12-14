@@ -44,6 +44,7 @@ WITH input AS MATERIALIZED (
     AND NOT EXISTS (
       SELECT 1 FROM public.file_data_refs AS r
       WHERE r.file_id = batch.file_id AND r.file_data_id = batch.id
+        AND (batch.type = 'main' OR r.media_complete IS NOT NULL)
     )
   ORDER BY batch.file_id, batch.id
   ON CONFLICT (tenant, name, queue, label)

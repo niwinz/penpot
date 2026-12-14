@@ -98,10 +98,13 @@
                     fragment-ids)]
     (put-snapshot-data file-id change-id "db" (blob/encode {:pages-index pages}))))
 
+(defn- get-coverage
+  [file-id change-id]
+  (th/db-get :file-data-refs {:file-id file-id :file-data-id change-id}))
+
 (defn- get-ids
   [file-id change-id field]
-  (some-> (th/db-get :file-data-refs {:file-id file-id
-                                      :file-data-id change-id})
+  (some-> (get-coverage file-id change-id)
           (get field)
           db/pgarray->vector))
 
@@ -134,7 +137,9 @@
           ids     (fdata/get-used-pointer-ids data)]
       (t/is (seq ids))
       (t/is (= ids (set (get-fragment-ids file-id file-id))))
-      (t/is (= [] (get-media-ids file-id file-id))))))
+      (t/is (= [] (get-media-ids file-id file-id)))
+      (t/is (nil? (:media-complete (get-coverage file-id file-id))))
+      (t/is (empty? (get-missing-ids file-id))))))
 
 (t/deftest a-main-rewrite-at-the-same-revn-replaces-its-coverage-without-opening-fragments
   (binding [cf/flags (disj cf/flags :feature-fdata-pointer-map :feature-fdata-objects-map)]
@@ -201,7 +206,88 @@
     (with-redefs [fdata/load-pointer (fn [& _] (throw (ex-info "unexpected fragment load" {})))]
       (t/is (true? (index-payload file-id file-id))))
     (t/is (= #{outer-id page-ref} (set (get-fragment-ids file-id file-id))))
-    (t/is (= [] (get-media-ids file-id file-id)))))
+    (t/is (= [] (get-media-ids file-id file-id)))
+    (t/is (nil? (:media-complete (get-coverage file-id file-id))))))
+
+(t/deftest reads-media-from-the-persisted-main-without-publishing-media-coverage
+  (let [file-id   (create-file 1)
+        key       (change-key file-id file-id)
+        pointer   (uuid/next)
+        page-id   (uuid/next)
+        media-id  (uuid/next)
+        asset-id  (uuid/next)
+        source    (th/db-get :file-data key)
+        payload   (blob/encode {:pages-index {page-id (th/fragment-pointer file-id pointer page-id)}
+                                :media {asset-id {}}})]
+    (put-fragment file-id pointer (page-with-media media-id))
+    (fdata/upsert! th/*system*
+                   (assoc key :type "main"
+                          :backend "storage" :data payload
+                          :storage-object-id (:storage-object-id source))
+                   ::fdata/fragment-ids [pointer])
+    (let [source (th/db-get :file-data key)]
+      (t/is (= "storage" (:backend source)))
+      (t/is (= #{media-id asset-id} (db/run! th/*system* index/get-main-media-ids source))))
+    (t/is (= [pointer] (get-fragment-ids file-id file-id)))
+    (t/is (= [] (get-media-ids file-id file-id)))
+    (t/is (nil? (:media-complete (get-coverage file-id file-id))))))
+
+(t/deftest main-media-extraction-rejects-a-missing-fragment-in-an-unused-section
+  (let [file-id (create-file 1)
+        source  (th/db-get :file-data (change-key file-id file-id))
+        data    {:unused (th/fragment-pointer file-id (uuid/next))
+                 :media {(uuid/next) {}}}]
+    (t/is (th/ex-of-code? (ex/try! (index/get-main-media-ids
+                                    th/*system* (assoc source :backend "db" :data (blob/encode data))))
+                          :fragment-not-found))))
+
+(t/deftest main-media-extraction-rejects-a-missing-implicit-fragment
+  (let [file-id (create-file 1)
+        source  (th/db-get :file-data (change-key file-id file-id))
+        data    {:pages-index {(uuid/next) {:objects (th/fragment-pointer file-id (uuid/next))}}}]
+    (t/is (th/ex-of-code? (ex/try! (index/get-main-media-ids
+                                    th/*system* (assoc source :backend "db" :data (blob/encode data))))
+                          :fragment-not-found))))
+
+(t/deftest main-media-extraction-rejects-an-invalid-root
+  (let [file-id (create-file 1)
+        source  (th/db-get :file-data (change-key file-id file-id))
+        data    {:pages-index []}]
+    (t/is (th/ex-of-code? (ex/try! (index/get-main-media-ids
+                                    th/*system* (assoc source :backend "db" :data (blob/encode data))))
+                          :invalid-main-payload))))
+
+(t/deftest recertifies-a-snapshot-without-replacing-its-fragment-coverage
+  (let [file-id   (create-file 1)
+        id        (create-snapshot file-id {})
+        pointer   (uuid/next)
+        media-id  (uuid/next)]
+    (put-fragment file-id pointer (page-with-media media-id))
+    (put-page-snapshot file-id id [pointer])
+    (th/db-exec! ["INSERT INTO file_data_refs (file_id, file_data_id, fragment_ids, media_ids)
+                   VALUES (?, ?, ARRAY[?]::uuid[], '{}'::uuid[])" file-id id pointer])
+    (t/is (nil? (:media-complete (get-coverage file-id id))))
+    (t/is (= [id] (get-missing-ids file-id)))
+    (t/is (true? (index-payload file-id id)))
+    (t/is (true? (:media-complete (get-coverage file-id id))))
+    (t/is (= [pointer] (get-fragment-ids file-id id)))
+    (t/is (= [media-id] (get-media-ids file-id id)))
+    (t/is (empty? (get-missing-ids file-id)))))
+
+(t/deftest partial-recertification-keeps-previously-observed-media
+  (let [file-id   (create-file 1)
+        id        (create-snapshot file-id {})
+        pointer   (uuid/next)
+        known-id  (uuid/next)
+        inline-id (uuid/next)]
+    (put-page-snapshot file-id id [pointer] :inline {(uuid/next) (page-with-media inline-id)})
+    (th/db-exec! ["INSERT INTO file_data_refs (file_id, file_data_id, fragment_ids, media_ids)
+                   VALUES (?, ?, ARRAY[?]::uuid[], ARRAY[?]::uuid[])" file-id id pointer known-id])
+    (t/is (true? (index-payload file-id id)))
+    (t/is (false? (:media-complete (get-coverage file-id id))))
+    (t/is (= [pointer] (get-fragment-ids file-id id)))
+    (t/is (= #{known-id inline-id} (set (get-media-ids file-id id))))
+    (t/is (empty? (get-missing-ids file-id)))))
 
 (t/deftest replacing-snapshot-bytes-invalidates-coverage-atomically
   (let [file-id   (create-file 1)
@@ -251,7 +337,8 @@
     (put-revision-data file-id id "db" [{:redo-changes []}])
     (index-payload file-id id)
     (t/is (= [] (get-fragment-ids file-id id)))
-    (t/is (= [] (get-media-ids file-id id)))))
+    (t/is (= [] (get-media-ids file-id id)))
+    (t/is (true? (:media-complete (get-coverage file-id id))))))
 
 (t/deftest indexes-fragments-and-media-from-a-marked-snapshot
   (let [file-id      (create-file 1)
@@ -390,6 +477,7 @@
     (t/is (= (assoc params :indexed true) (run-index file-id change-id)))
     (t/is (= [pointer] (get-fragment-ids file-id change-id)))
     (t/is (= [] (get-media-ids file-id change-id)))
+    (t/is (false? (:media-complete (get-coverage file-id change-id))))
     (t/is (= [] (get-missing-ids file-id)))
     (t/is (= (assoc params :indexed false) (run-index file-id change-id)))))
 
@@ -439,6 +527,23 @@
         (t/is (identical? timeout (ex-cause failure)))))
     (t/is (= [:read :collect :read] @events))
     (t/is (nil? (get-fragment-ids file-id change-id)))
+    (t/is (= [change-id] (get-missing-ids file-id)))))
+
+(t/deftest a-recertification-timeout-leaves-the-old-coverage-unchanged
+  (let [file-id   (create-file 1)
+        change-id (create-snapshot file-id {})
+        pointer   (uuid/next)
+        media-id  (uuid/next)
+        timeout   (SocketTimeoutException. "fixture timeout")]
+    (put-stored-fragment file-id pointer (page-with-media media-id))
+    (put-page-snapshot file-id change-id [pointer])
+    (th/db-exec! ["INSERT INTO file_data_refs (file_id, file_data_id, fragment_ids, media_ids)
+                   VALUES (?, ?, ARRAY[?]::uuid[], ARRAY[?]::uuid[])" file-id change-id pointer media-id])
+    (with-redefs [sto/get-object-bytes (fn [& _] (throw timeout))]
+      (t/is (identical? timeout (ex/try! (index-payload file-id change-id)))))
+    (t/is (= [pointer] (get-fragment-ids file-id change-id)))
+    (t/is (= [media-id] (get-media-ids file-id change-id)))
+    (t/is (nil? (:media-complete (get-coverage file-id change-id))))
     (t/is (= [change-id] (get-missing-ids file-id)))))
 
 (t/deftest an-interruption-reading-a-fragment-propagates-unchanged
@@ -562,7 +667,8 @@
     (put-snapshot-with-implicit-objects file-id change-id (uuid/next) inline-media)
     (t/is (:indexed (run-index file-id change-id)))
     (t/is (= [] (get-fragment-ids file-id change-id)))
-    (t/is (= [inline-media] (get-media-ids file-id change-id)))))
+    (t/is (= [inline-media] (get-media-ids file-id change-id)))
+    (t/is (false? (:media-complete (get-coverage file-id change-id))))))
 
 (t/deftest a-media-reference-array-cannot-contain-null
   (let [file-id   (create-file 1)
@@ -588,6 +694,7 @@
     (t/is (true? (index-payload file-id empty-id)))
     (t/is (= [] (get-fragment-ids file-id empty-id)))
     (t/is (= [] (get-media-ids file-id empty-id)))
+    (t/is (true? (:media-complete (get-coverage file-id empty-id))))
     (t/is (= [] (get-missing-ids file-id)))))
 
 (t/deftest offload-preserves-the-references-of-the-same-persisted-payload
@@ -717,6 +824,8 @@
         new-media  (uuid/next)
         old        (put-snapshot-data file-id id "storage" (blob/encode {:media {old-media {}}}))
         get-bytes  sto/get-object-bytes]
+    (th/db-exec! ["INSERT INTO file_data_refs (file_id, file_data_id, fragment_ids, media_ids)
+                   VALUES (?, ?, '{}'::uuid[], ARRAY[?]::uuid[])" file-id id old-media])
     (with-redefs [sto/get-object-bytes (fn [storage object]
                                          (let [bytes (get-bytes storage object)]
                                            (put-snapshot-data file-id id "db" (blob/encode {:media {new-media {}}})
@@ -725,7 +834,8 @@
       (t/is (false? (:indexed (run-index file-id id)))))
     (t/is (nil? (get-media-ids file-id id)))
     (t/is (:indexed (run-index file-id id)))
-    (t/is (= [new-media] (get-media-ids file-id id)))))
+    (t/is (= [new-media] (get-media-ids file-id id)))
+    (t/is (true? (:media-complete (get-coverage file-id id))))))
 
 (t/deftest propagates-a-storage-read-failure-even-if-the-snapshot-is-purged
   (let [file-id    (create-file 1)

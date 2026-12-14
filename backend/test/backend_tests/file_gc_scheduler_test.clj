@@ -51,3 +51,18 @@
       (t/is (= #{(str due) (str trashed)}
                (into #{} (map :label) (th/db-query :job {:status "new"}))))
       (t/is (= 4 (count (th/db-exec! ["SELECT file_id FROM file_gc_pending"])))))))
+
+(t/deftest media-admission-does-not-require-pointer-maps
+  (let [file-id (create-file 1 (th/create-profile* 1))
+        due     (ct/in-past "1h")]
+    (th/db-insert! :file-gc-pending {:file-id file-id :gc "media" :next-attempt-at due})
+    (th/db-insert! :file-gc-pending {:file-id file-id :gc "fragments" :next-attempt-at due})
+    (binding [cf/flags (-> cf/flags (disj :feature-fdata-pointer-map) (conj :file-media-gc))]
+      (th/run-task! :file-gc-scheduler {})
+      (th/run-task! :file-gc-scheduler {}))
+    (let [[job :as jobs] (th/db-query :job {:status "new"})]
+      (t/is (= 1 (count jobs)))
+      (t/is (= "file-media-gc" (:name job)))
+      (t/is (= {:file-id (str file-id)} (:params (jobs/get-job th/*system* (:id job)))))
+      (t/is (:exclusive job))
+      (t/is (= 2 (count (th/db-query :file-gc-pending {:file-id file-id})))))))

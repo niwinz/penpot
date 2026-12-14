@@ -241,7 +241,7 @@
       (try
         (t/is (= workers @started))
         (t/is (every? #(th/db-get :scheduled-task {:id %})
-                      ["file-snapshots-gc" "file-assets-gc"
+                      ["file-snapshots-gc" "file-assets-gc" "purge-file-media-objects"
                        "upload-sessions-gc" "purge-team-font-variant-scheduler"]))
         (t/is (nil? (th/db-get :scheduled-task {:id "file-data-gc"})))
         (finally

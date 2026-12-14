@@ -327,7 +327,7 @@
                      {:id (:id result-1)})
 
       ;; Permanently delete the marked media row.
-      (let [res (th/run-task! :file-assets-gc)]
+      (let [res (th/run-task! :purge-file-media-objects)]
         (t/is (= 1 (:processed res))))
 
       ;; check that we still have all the storage objects
@@ -555,7 +555,7 @@
     ;; now we proceed to manually delete all file_media_object
     (th/db-exec! ["update file_media_object set deleted_at = ?" (ct/now)])
 
-    (let [res (th/run-task! :file-assets-gc)]
+    (let [res (th/run-task! :purge-file-media-objects)]
       (t/is (= 2 (:processed res))))
 
     ;; run the touched gc task

@@ -104,6 +104,26 @@
       (t/is (= (assoc params :indexed true) result))
       (t/is (= [2 0] [attempt-no retry-num])))))
 
+(t/deftest an-expired-recertification-attempt-preserves-existing-fragment-coverage
+  (let [{:keys [params job-id]} (submit-index-with-fragments 1)
+        {:keys [file-id file-data-id]} params
+        [fragment]              (th/db-query :file-data {:file-id file-id :type "fragment"})
+        load-pointer            fdata/load-pointer]
+    (th/db-exec! ["INSERT INTO file_data_refs (file_id, file_data_id, fragment_ids, media_ids)
+                   VALUES (?, ?, ARRAY[?]::uuid[], '{}'::uuid[])" file-id file-data-id (:id fragment)])
+    (with-redefs [fdata/load-pointer
+                  (fn [& args]
+                    (let [body (apply load-pointer args)]
+                      (th/expire-job-attempt job-id)
+                      body))]
+      (t/is (= "interrupted" (:status (th/execute-job th/*system* {:id job-id})))))
+    (let [coverage (th/db-get :file-data-refs params)]
+      (t/is (nil? (:media-complete coverage)))
+      (t/is (= [(:id fragment)] (db/pgarray->vector (:fragment-ids coverage)))))
+    (jobs/reconcile-expired th/*system* (cf/get :tenant))
+    (t/is (= (assoc params :indexed true) (:result (run-ready-retry job-id))))
+    (t/is (true? (:media-complete (th/db-get :file-data-refs params))))))
+
 (t/deftest committed-index-coverage-survives-a-lost-attempt-and-replay
   (let [{:keys [params job-id]} (submit-index-with-fragments 1)
         {:keys [attempt-token]} (th/claim-job th/*system* job-id)]

@@ -20,24 +20,11 @@
    [integrant.core :as ig]))
 
 (defn- get-fragment-content
-  [cfg file-id file-data-id fragment-file-id fragment-id]
+  [cfg fragment-file-id fragment-id]
   (jobs/heartbeat cfg)
   ;; A PointerMap retains its initial empty map when its loader returns nil.
   ;; Check the stored content before handing it to the pointer.
-  (let [content (try
-                  (fdata/load-pointer cfg fragment-file-id fragment-id)
-                  (catch clojure.lang.ExceptionInfo cause
-                    (let [{:keys [type code]} (ex-data cause)]
-                      (if (and (= :internal type) (= :fragment-not-found code))
-                        (do
-                          (l/wrn :hint "snapshot fragment not found while indexing references"
-                                 :code code
-                                 :file-id file-id
-                                 :file-data-id file-data-id
-                                 :fragment-id fragment-id
-                                 :fragment-file-id fragment-file-id)
-                          {})
-                        (throw cause)))))]
+  (let [content (fdata/load-pointer cfg fragment-file-id fragment-id)]
     (when-not (map? content)
       (ex/raise :type :internal
                 :code :invalid-fragment-payload
@@ -45,6 +32,24 @@
                 :file-id fragment-file-id
                 :fragment-id fragment-id))
     content))
+
+(defn- get-snapshot-fragment-content
+  [cfg {:keys [file-id id]} media-complete fragment-file-id fragment-id]
+  (try
+    (get-fragment-content cfg fragment-file-id fragment-id)
+    (catch clojure.lang.ExceptionInfo cause
+      (let [{:keys [type code]} (ex-data cause)]
+        (if (and (= :internal type) (= :fragment-not-found code))
+          (do
+            (l/wrn :hint "snapshot fragment not found while indexing references"
+                   :code code
+                   :file-id file-id
+                   :file-data-id id
+                   :fragment-id fragment-id
+                   :fragment-file-id fragment-file-id)
+            (vreset! media-complete false)
+            {})
+          (throw cause))))))
 
 (defn- resolve-fragment
   [load-fragment value]
@@ -55,34 +60,64 @@
       (load-fragment (:file-id metadata) id))
     value))
 
-(defn- get-root-refs
-  [cfg {:keys [file-id id type]} data]
+(defn- validate-root
+  [{:keys [file-id id type]} data]
   (when-not (fdata/root-map? data)
     (ex/raise :type :internal
               :code (if (= type "main") :invalid-main-payload :invalid-snapshot-payload)
               :hint "expected a file root map with a pages index map"
               :file-id file-id
+              :id id)))
+
+(defn- get-root-media-ids
+  [data load-fragment]
+  (binding [pmap/*load-fn* load-fragment]
+    (media/get-snapshot-media-ids data (partial resolve-fragment load-fragment))))
+
+(defn- get-payload
+  [cfg source]
+  (->> source
+       (fdata/resolve-file-data cfg)
+       (fdata/decode-file-data cfg)
+       :data))
+
+(defn get-main-media-ids
+  "Read the media IDs of a canonical main source row without migrating or
+  writing file data. Missing fragments and other read errors propagate."
+  [cfg {:keys [file-id id type] :as source}]
+  (when-not (= type "main")
+    (ex/raise :type :internal
+              :code :invalid-main-payload
+              :hint "expected a canonical main payload"
+              :file-id file-id
               :id id))
-  (let [fragment-ids (fdata/get-used-pointer-ids data)
-        media-ids    (if (= type "snapshot")
-                       (let [load-fragment (partial get-fragment-content cfg file-id id)]
-                         (binding [pmap/*load-fn* load-fragment]
-                           (media/get-snapshot-media-ids data (partial resolve-fragment load-fragment))))
-                       [])]
-    {:fragment-ids fragment-ids :media-ids media-ids}))
+  (let [data (get-payload cfg source)]
+    (validate-root source data)
+    (get-root-media-ids data (partial get-fragment-content cfg))))
 
 (defn- get-refs
   [cfg {:keys [type] :as source}]
-  (let [data (->> source
-                  (fdata/resolve-file-data cfg)
-                  (fdata/decode-file-data cfg)
-                  :data)]
-    (if (= type "revision")
-      {:fragment-ids [] :media-ids (media/get-revision-media-ids data)}
-      (get-root-refs cfg source data))))
+  (let [data (get-payload cfg source)]
+    (case type
+      "revision"
+      {:fragment-ids [] :media-ids (media/get-revision-media-ids data) :media-complete true}
+
+      "snapshot"
+      (do
+        (validate-root source data)
+        (let [fragment-ids   (fdata/get-used-pointer-ids data)
+              media-complete (volatile! true)
+              load-fragment  (partial get-snapshot-fragment-content cfg source media-complete)
+              media-ids      (get-root-media-ids data load-fragment)]
+          {:fragment-ids fragment-ids :media-ids media-ids :media-complete @media-complete}))
+
+      "main"
+      (do
+        (validate-root source data)
+        {:fragment-ids (fdata/get-used-pointer-ids data) :media-ids [] :media-complete nil}))))
 
 (defn index-payload
-  "Index one uncovered payload; return true only if coverage was inserted.
+  "Index one payload; return true only if coverage was inserted or recertified.
   Read all content before locking the active attempt and source row."
   [cfg file-id file-data-id]
   (jobs/heartbeat cfg)

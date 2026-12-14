@@ -25,11 +25,12 @@
 (def ^:private submit-audit audit/submit)
 
 (defn- create-file
-  []
-  (let [profile (th/create-profile* 1)]
-    (th/create-file* 1 {:profile-id (:id profile)
-                        :project-id (:default-project-id profile)
-                        :features #{"fdata/objects-map"}})))
+  ([] (create-file 1))
+  ([i]
+   (let [profile (th/create-profile* i)]
+     (th/create-file* i {:profile-id (:id profile)
+                         :project-id (:default-project-id profile)
+                         :features #{"fdata/objects-map"}}))))
 
 (defn- insert-fragment
   [file-id deleted-at]
@@ -171,3 +172,33 @@
       (consume)
       (t/is (some? (get-check file-id)))
       (t/is (not= cursor (get-cursor))))))
+
+(defn- insert-media
+  [file-id]
+  (let [object-id (uuid/next)]
+    (th/db-insert! :storage-object {:id object-id :size 1 :backend "test"})
+    (th/create-file-media-object* {:file-id file-id :media-id object-id :mtype "image/png"})))
+
+(t/deftest saved-changes-register-media-without-fragments
+  (let [file-id (:id (create-file))]
+    (insert-media file-id)
+    (save-event file-id "partial")
+    (binding [cf/flags (-> cf/flags (disj :feature-fdata-pointer-map) (conj :file-media-gc))]
+      (consume))
+    (t/is (some? (th/db-get :file-gc-pending {:file-id file-id :gc "media"})))
+    (t/is (nil? (get-check file-id)))
+    (t/is (empty? (th/db-exec! ["SELECT id FROM job"])))))
+
+(t/deftest only-worker-snapshot-purges-register-the-media-owners-they-report
+  (let [file-id   (:id (create-file))
+        owner-id  (:id (create-file 2))
+        untrusted (:id (create-file 3))]
+    (insert-media owner-id)
+    (insert-media untrusted)
+    (insert-event "purge-file-snapshot" "backend" {:file-id file-id :media-file-ids [untrusted]} {})
+    (insert-event "purge-file-snapshot" "worker" {:file-id file-id :media-file-ids [owner-id]} {})
+    (binding [cf/flags (conj cf/flags :file-media-gc)]
+      (consume))
+    (t/is (some? (th/db-get :file-gc-pending {:file-id owner-id :gc "media"})))
+    (t/is (nil? (th/db-get :file-gc-pending {:file-id untrusted :gc "media"})))
+    (t/is (nil? (get-check owner-id)))))
