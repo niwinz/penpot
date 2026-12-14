@@ -685,6 +685,7 @@
     :file-data-refs-scheduler (ig/ref :app.tasks.file-data-refs-scheduler/job-def)
     :index-file-data-refs  (ig/ref :app.tasks.index-file-data-refs/job-def)
     :offload-file-data     (ig/ref :app.tasks.offload-file-data/job-def)
+    :offload-file-data-history (ig/ref :app.tasks.offload-file-data-history/job-def)
     :file-snapshots-gc     (ig/ref :app.tasks.file-snapshots-gc/job-def)
     :purge-file-snapshot   (ig/ref :app.tasks.purge-file-snapshot/job-def)
     :project-modified      (ig/ref :app.tasks.project-modified/job-def)
@@ -753,6 +754,11 @@
     ::mtx/metrics (ig/ref ::mtx/metrics)}
 
    :app.tasks.offload-file-data/job-def
+   {::db/pool     (ig/ref ::db/pool)
+    ::sto/storage (ig/ref ::sto/storage)
+    ::mtx/metrics (ig/ref ::mtx/metrics)}
+
+   :app.tasks.offload-file-data-history/job-def
    {::db/pool     (ig/ref ::db/pool)
     ::sto/storage (ig/ref ::sto/storage)
     ::mtx/metrics (ig/ref ::mtx/metrics)}

@@ -9,6 +9,17 @@
    [app.db :as db]
    [app.features.file-lifecycle :as lifecycle]))
 
+(def sql:profile-root-hidden-teams
+  "Select hidden team IDs. Callers can add a filter on owner.team_id."
+  "SELECT DISTINCT owner.team_id
+     FROM team_profile_rel AS owner
+     JOIN profile AS p ON p.id = owner.profile_id
+    WHERE owner.is_owner AND p.deleted_at IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM team_profile_rel AS member
+         WHERE member.team_id = owner.team_id
+           AND member.profile_id <> owner.profile_id)")
+
 (defn get-profile-root-hidden-team-ids
   "Return teams currently owned solely by a deleted profile."
   [cfg team-ids]
@@ -17,16 +28,7 @@
              (fn [{:keys [::db/conn]}]
                (into #{}
                      (map :team-id)
-                     (db/exec! conn ["SELECT DISTINCT owner.team_id
-                                        FROM team_profile_rel AS owner
-                                        JOIN profile AS p ON p.id = owner.profile_id
-                                       WHERE owner.team_id = ANY(?)
-                                         AND owner.is_owner
-                                         AND p.deleted_at IS NOT NULL
-                                         AND NOT EXISTS (
-                                           SELECT 1 FROM team_profile_rel AS member
-                                            WHERE member.team_id = owner.team_id
-                                              AND member.profile_id <> owner.profile_id)"
+                     (db/exec! conn [(str sql:profile-root-hidden-teams " AND owner.team_id = ANY(?)")
                                      (db/create-array conn "uuid" team-ids)]))))
     #{}))
 

@@ -171,7 +171,7 @@
 
 (defn record-offload-rows
   "Count file data rows moved by the offload job, broken down by row
-  type. Only successful runs emit rows, so there is no result label."
+  type. Count only committed attachments, even in a partially failed run."
   [cfg type amount]
   (record-count (mtx/instance cfg) :file-data-offload-rows
                 [(offload-type-label type)]
@@ -179,7 +179,7 @@
 
 (defn record-offload-bytes
   "Count file data bytes moved by the offload job, broken down by row
-  type. Only successful runs emit bytes, so there is no result label."
+  type. Count only committed attachments, even in a partially failed run."
   [cfg type amount]
   (record-count (mtx/instance cfg) :file-data-offload-bytes
                 [(offload-type-label type)]

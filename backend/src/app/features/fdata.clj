@@ -302,13 +302,18 @@
 
 (defn attach-offload
   "Attach a live upload only to the selected version of an unmarked DB
-  row. The caller holds the file lock and keeps the upload lock through
-  commit. Returns true only if attached."
-  [cfg {:keys [file-id id row-xid row-tid storage-object-id]}]
-  (and (some? (lock-file-data-upload cfg storage-object-id))
-       (pos? (db/get-update-count
-              (db/exec-one! cfg [sql:move-file-data-to-storage
-                                 storage-object-id file-id id row-xid row-tid])))))
+  row. The caller owns the publication transaction and any domain locks.
+  `before-attach` runs after locking the live upload. `where-exists` adds a
+  parameterized eligibility subquery to the update. Returns true only if attached."
+  [cfg {:keys [file-id id row-xid row-tid storage-object-id]} & {:keys [before-attach where-exists]}]
+  (boolean
+   (when (lock-file-data-upload cfg storage-object-id)
+     (when before-attach
+       (before-attach cfg))
+     (let [sql    (cond-> sql:move-file-data-to-storage
+                    where-exists (str " AND EXISTS (" (first where-exists) ")"))
+           params (into [sql storage-object-id file-id id row-xid row-tid] (rest where-exists))]
+       (pos? (db/get-update-count (db/exec-one! cfg params)))))))
 
 (defn touch-storage-object
   "Mark a storage object as touched so the storage GC can reclaim it once
