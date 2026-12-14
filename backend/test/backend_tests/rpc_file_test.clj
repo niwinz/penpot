@@ -4044,7 +4044,7 @@
       (t/is (= healthy-deadline (get-deletion-date :file {:id healthy}))))))
 
 (t/deftest trash-restore-does-not-extend-an-expired-file-deadline
-  (binding [ct/*clock* (ct/fixed-clock (ct/minus (ct/minus (th/get-db-time) (cf/get-deletion-delay)) "1d"))]
+  (binding [ct/*clock* (ct/fixed-clock (ct/minus (ct/minus (th/get-db-time) (cf/get-deletion-delay)) {:days 1}))]
     (let [profile (th/create-profile* 1)
           project (create-trash-project profile)
           file    (th/create-file* 1 {:profile-id (:id profile) :project-id (:id project)})

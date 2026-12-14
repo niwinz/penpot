@@ -314,12 +314,15 @@
       [nfo ndo])))
 
 (def ^:private sql:get-touched-storage-objects
+  ;; Only the file-data handler can clear a later touch without moving an
+  ;; existing deletion deadline. Its bucket can be stored as JSON or Transit.
   "SELECT so.*
      FROM storage_object AS so
     WHERE so.touched_at IS NOT NULL
       AND so.touched_at <= ?
       AND so.status = 'valid'
-      AND so.deleted_at IS NULL
+      AND (so.deleted_at IS NULL
+           OR COALESCE(so.metadata->>'bucket', so.metadata->>'~:bucket') = 'file-data')
     ORDER BY touched_at ASC
       FOR UPDATE
      SKIP LOCKED

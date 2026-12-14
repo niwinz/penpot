@@ -404,8 +404,8 @@
                                          :project-id (:default-project-id profile)}))
         check   {:file-id file-id :gc "fragments"}
         id      (jobs/submit cfg {::jobs/name :file-gc-scheduler
-                                   ::jobs/queue :runner-test
-                                   ::jobs/params {}})]
+                                  ::jobs/queue :runner-test
+                                  ::jobs/params {}})]
     (th/db-insert! :file-gc-pending (assoc check :next-attempt-at (ct/in-past "1h")))
     (binding [cf/flags (conj cf/flags :feature-fdata-pointer-map)]
       (run-one cfg))

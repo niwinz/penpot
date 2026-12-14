@@ -656,7 +656,8 @@
                          gc-touched/process-chunk chunk)))
     (t/is (some? (sto/get-object storage object-id)))))
 
-(t/deftest touched-gc-does-not-move-a-file-data-deletion-deadline
+(defn- assert-file-data-touch-cleared-without-moving-deadline
+  []
   (let [storage   (sto/resolve th/*system*)
         object-id (:id (upload-unattached-file-data storage))]
     (t/is (= 1 (:delete (th/run-task! :storage-gc-touched {:skip-delay true}))))
@@ -669,6 +670,27 @@
         (t/is (some? deleted-at))
         (t/is (= deleted-at (:deleted-at row)))
         (t/is (nil? (:touched-at row)))))))
+
+(t/deftest touched-gc-keeps-the-deadline-of-marked-file-data-with-transit-metadata
+  (binding [cf/config (assoc cf/config :storage-metadata-as-json false)]
+    (assert-file-data-touch-cleared-without-moving-deadline)))
+
+(t/deftest touched-gc-keeps-the-deadline-of-marked-file-data-with-json-metadata
+  (binding [cf/config (assoc cf/config :storage-metadata-as-json true)]
+    (assert-file-data-touch-cleared-without-moving-deadline)))
+
+(t/deftest touched-gc-skips-already-marked-objects-from-other-buckets
+  (let [deleted-at (ct/truncate (ct/in-past "2h") :micros)
+        touched-at (ct/truncate (ct/in-past "1h") :micros)
+        object     (th/db-insert! :storage-object {:backend "fs"
+                                                   :deleted-at deleted-at
+                                                   :touched-at touched-at
+                                                   :metadata (db/json {:bucket "file-media-object"
+                                                                       :content-type "application/octet-stream"})})]
+    (t/is (= {:freeze 0 :delete 0} (th/run-task! :storage-gc-touched {:skip-delay true})))
+    (t/is (= {:deleted-at deleted-at :touched-at touched-at}
+             (select-keys (th/db-get :storage-object {:id (:id object)} {::db/remove-deleted false})
+                          [:deleted-at :touched-at])))))
 
 (t/deftest storage-gc-touched-null-metadata
   ;; A NULL metadata column (predates any normalization) flows through

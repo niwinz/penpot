@@ -15,7 +15,7 @@
     admin console.
   - the telemetry consumer sends the anonymized copies (the shadow
     rows, `source LIKE 'telemetry:%'`) to the telemetry endpoint.
-  - the permanent file-change-refs consumer schedules local indexing.
+  - the permanent file-change-refs consumer registers pending fragment checks.
 
    Each transport lives in its own namespace (`...consumers.nexus`,
    `...consumers.admin-console`, `...consumers.telemetry`); this one

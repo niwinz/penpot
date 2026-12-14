@@ -852,7 +852,7 @@
   [job-id]
   (db/exec-one! *pool* ["UPDATE job SET lease_until = clock_timestamp() - interval '1 second'
                         WHERE id = ? AND delivery_mode = 'postgres' AND status = 'running'"
-                       job-id]))
+                        job-id]))
 
 (def sql:pending-jobs
   "select * from job

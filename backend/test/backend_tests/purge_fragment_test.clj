@@ -133,9 +133,10 @@
     (jobs/invoke (assoc th/*system*
                         ::jobs/name :purge-fragment
                         ::jobs/params {:file-id file-id :fragment-id id}
-                        ::jobs/context context
-                        ::jobs/job-id (:id job)))
+                        ::jobs/context context))
     (t/is (nil? (get-data file-id id)))
+    (t/is (= {:status "new" :attempt-no 0}
+             (select-keys (jobs/get-job th/*system* (:id job)) [:status :attempt-no])))
     (t/is (= [{}] (mapv :context (get-events))))))
 
 (t/deftest an-already-queued-job-cannot-purge-with-pointer-maps-disabled

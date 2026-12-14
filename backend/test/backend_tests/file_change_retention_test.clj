@@ -470,7 +470,7 @@
                   (deliver release true)))
               (t/is (= {:deleted true} (:result (deref collecting 10000 ::timeout))))
               (let [{:keys [id] :as job} (th/db-get :job {:name "restore-deleted-team-files"
-                                                         :status "retry"})]
+                                                          :status "retry"})]
                 (th/db-exec! ["UPDATE job SET scheduled_at = clock_timestamp() WHERE id = ?" id])
                 (let [result (th/execute-job th/*system* job)]
                   (t/is (= "retry" (:status result)))

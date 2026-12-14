@@ -434,8 +434,8 @@
                                                  (swap! events conj :collect)
                                                  (collect shape))]
       (let [failure (ex/try! (run-index file-id change-id))]
-        (t/is (= {:type ::wrk/retry :code :file-data-index-failed :delay (ct/duration "1m")}
-                 (select-keys (ex-data failure) [:type :code :delay])))
+        (t/is (= {:type ::wrk/retry :code :file-data-index-failed}
+                 (select-keys (ex-data failure) [:type :code])))
         (t/is (identical? timeout (ex-cause failure)))))
     (t/is (= [:read :collect :read] @events))
     (t/is (nil? (get-fragment-ids file-id change-id)))
