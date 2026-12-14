@@ -613,7 +613,7 @@
                 (assoc :vern vern)
                 (assoc :version (:version snapshot))
                 (assoc :has-media-trimmed false)
-                (assoc :modified-at (:modified-at snapshot))
+                (assoc :modified-at (ct/now))
                 (assoc :features (:features snapshot)))
 
             file

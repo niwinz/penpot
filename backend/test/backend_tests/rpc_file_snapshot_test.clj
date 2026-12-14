@@ -219,6 +219,41 @@
     (t/is (not-any? #{:file-restored} @events))
     (t/is (= #{"user"} (into #{} (map :created-by) (th/db-query :file-change {:file-id file-id}))))))
 
+(t/deftest snapshot-restore-dates-the-new-main-without-redating-the-snapshot
+  (let [profile   (th/create-profile* 1)
+        file      (th/create-file* 1 {:profile-id (:id profile)
+                                      :project-id (:default-project-id profile)})
+        file-id   (:id file)
+        created   (th/command! {::th/type :create-file-snapshot
+                                ::rpc/profile-id (:id profile)
+                                :file-id file-id
+                                :label "v1"})
+        snap-id   (get-in created [:result :id])
+        history   {:file-id file-id :id snap-id}
+        change    (th/db-get :file-change history)
+        snapshot  (th/db-get :file-data history)
+        restored  (ct/truncate (ct/in-future "10m") :millisecond)]
+    (t/is (th/success? created))
+    (with-redefs [ct/now (constantly restored)]
+      (t/is (th/success? (th/command! {::th/type :restore-file-snapshot
+                                       ::rpc/profile-id (:id profile)
+                                       :file-id file-id :id snap-id}))))
+    (let [head   (th/db-get :file {:id file-id})
+          main   (th/db-get :file-data {:file-id file-id :id file-id})
+          out    (th/command! {::th/type :get-file
+                               ::rpc/profile-id (:id profile)
+                               :id file-id})
+          public (:result out)
+          auth   {::rpc/profile-id (:id profile)}]
+      (t/is (th/success? out))
+      (t/is (= restored (:modified-at head) (:modified-at main) (:modified-at public)))
+      (t/is (not= (files/get-file-etag auth public)
+                  (files/get-file-etag auth (assoc public :modified-at (:updated-at change))))))
+    (t/is (= (select-keys change [:id :created-at :updated-at :deleted-at])
+             (select-keys (th/db-get :file-change history) [:id :created-at :updated-at :deleted-at])))
+    (t/is (= (select-keys snapshot [:id :created-at :modified-at :deleted-at])
+             (select-keys (th/db-get :file-data history) [:id :created-at :modified-at :deleted-at])))))
+
 (defn- update-file!
   [& {:keys [profile-id file-id changes revn] :or {revn 0}}]
   (let [params {::th/type :update-file
