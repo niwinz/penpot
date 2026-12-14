@@ -41,7 +41,7 @@
 
 (defn- get-jobs
   []
-  (th/db-query :job {:name "offload-file-data-history" :queue "postgres/file-data-tiering"}))
+  (th/db-query :job {:name "offload-file-data-history"}))
 
 (defn- run-scheduler
   []
@@ -56,6 +56,19 @@
       (t/is (some? (:cron entry)))
       (t/is (uuid? (cron/submit-cron-job th/*system* entry)))
       (t/is (nil? (cron/submit-cron-job th/*system* entry))))))
+
+(t/deftest pending-cleanup-takes-precedence-over-history
+  (binding [cf/flags (conj cf/flags :tiered-file-data-storage)]
+    (insert-snapshot (create-file) 1)
+    (t/is (= {:scheduled 1 :skipped 0} (run-scheduler)))
+    (let [[move] (get-jobs)
+          entry  (first (filter #(= :storage-pending-gc (:job %)) (main/worker-cron-entries)))
+          _      (th/db-update! :job {:scheduled-at (ct/in-past "1m")} {:id (:id move)})
+          id     (cron/submit-cron-job th/*system* (assoc entry :id (:job entry)))
+          scope  {:tenant (cf/get :tenant) :queue :maintenance}]
+      (t/is (= "postgres/maintenance" (:queue move)))
+      (t/is (= id (:id (jobs/claim-next th/*system* scope))))
+      (t/is (= (:id move) (:id (jobs/claim-next th/*system* scope)))))))
 
 (t/deftest admits-only-eligible-history-and-recovers-after-terminal-failure
   (let [file-id  (create-file)

@@ -35,6 +35,7 @@
       (let [[row :as queued] (th/db-exec! ["SELECT * FROM job"])]
         (t/is (= 1 (count queued)))
         (t/is (= "purge-fragment" (:name row)))
+        (t/is (= "postgres/maintenance" (:queue row)))
         (t/is (= {:file-id (str file-id) :fragment-id (str due)} (:params (jobs/get-job th/*system* (:id row)))))
         (t/is (:exclusive row))
         (th/db-update! :job {:status "failed"} {:id (:id row)}))

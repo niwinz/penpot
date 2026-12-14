@@ -47,6 +47,7 @@
       (th/run-task! :file-snapshots-gc))
     (let [jobs (get-jobs)]
       (t/is (= 2 (count jobs)))
+      (t/is (every? #(= "postgres/maintenance" (:queue %)) jobs))
       (t/is (every? :exclusive jobs))
       (t/is (= #{(str file-a "/" due) (str file-b "/" due)} (into #{} (map :label) jobs)))
       (t/is (= #{{:file-id (str file-a) :snapshot-id (str due)}

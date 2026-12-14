@@ -62,6 +62,22 @@
     :cron "0 0 * * *"
     :props {:min-age 3600000}}])
 
+(t/deftest storage-cleanup-runs-on-maintenance-and-discovery-stays-on-cron
+  (binding [cf/flags (into cf/flags #{:tiered-file-data-storage :feature-fdata-pointer-map})]
+    (let [entries (into {} (map (juxt :job identity)) (main/worker-cron-entries))
+          cfg     (make-cfg)]
+      (doseq [[queue jobs] {"postgres/maintenance" [:storage-gc-deleted
+                                                    :storage-gc-touched
+                                                    :storage-pending-gc]
+                            "postgres/cron" [:offload-file-data-history-scheduler
+                                             :file-snapshots-gc
+                                             :file-fragment-purge-scheduler]}]
+        (doseq [job jobs]
+          (let [entry (assoc (get entries job) :id job)
+                id    (cron/submit-cron-job cfg entry)]
+            (t/is (= queue (:queue (get-job cfg id))))
+            (t/is (nil? (cron/submit-cron-job cfg entry)))))))))
+
 (t/deftest purge-schedulers-use-hourly-dedupe
   (with-redefs [libraries/file-jobs-enabled? (constantly true)
                 libraries/project-jobs-enabled? (constantly true)

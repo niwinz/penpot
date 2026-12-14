@@ -21,7 +21,8 @@
                          (if (jobs/submit cfg {::jobs/name :offload-file-data-history
                                                ::jobs/params {:file-id file-id :file-data-id file-data-id}
                                                ::jobs/label (str file-id "/" file-data-id)
-                                               ::jobs/queue :file-data-tiering
+                                               ::jobs/queue :maintenance
+                                               ::jobs/priority 50
                                                ::jobs/replay-safe true
                                                ::jobs/skip-if-active true})
                            (update result :scheduled inc)

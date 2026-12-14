@@ -21,6 +21,7 @@
   (jobs/submit cfg {::jobs/name job
                     ::jobs/params params
                     ::jobs/label (get-label (:file-id params) payload-id)
+                    ::jobs/queue :maintenance
                     ::jobs/skip-if-active true}))
 
 (defn- scheduled-purge?

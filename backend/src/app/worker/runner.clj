@@ -144,7 +144,7 @@
         (jobs/cleanup-throttle (:id job) (:attempt-token job))))))
 
 (defn- start-thread
-  [{:keys [::id ::wrk/queue ::wrk/tenant] :as cfg}]
+  [{:keys [::id ::wrk/queue ::wrk/tenant ::wrk/job-names] :as cfg}]
   (px/thread
     {:name (str "penpot/job-runner/" id)}
     (l/inf :hint "started" :id id :tenant tenant :queue queue)
@@ -152,7 +152,7 @@
       (loop [idle-ms 50]
         (when-not (px/interrupted?)
           (let [ran? (try
-                       (when-let [job (jobs/claim-next cfg {:tenant tenant :queue queue})]
+                       (when-let [job (jobs/claim-next cfg {:tenant tenant :queue queue :names job-names})]
                          (run-job cfg job)
                          true)
                        (catch InterruptedException cause
@@ -173,6 +173,7 @@
 (def ^:private schema:params
   [:map
    [::wrk/parallelism {:optional true} ::sm/int]
+   [::wrk/job-names {:optional true} [::sm/set :keyword]]
    [::wrk/queue :keyword]
    [::wrk/tenant ::sm/text]
    ::jobs/defs

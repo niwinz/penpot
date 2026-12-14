@@ -12,6 +12,7 @@
    [app.config :as cf]
    [app.db :as db]
    [app.jobs :as jobs]
+   [app.main :as main]
    [app.metrics :as mtx]
    [app.msgbus :as mbus]
    [app.rpc :as-alias rpc]
@@ -117,6 +118,49 @@
 (defn- with-reconciler
   [cfg f]
   (with-component ::wrk/reconciler cfg f))
+
+(t/deftest maintenance-can-run-cleanup-while-an-offload-is-blocked
+  (let [started   (promise)
+        release   (promise)
+        offload   (fn [_ _]
+                    (deliver started true)
+                    (await-value release)
+                    {})
+        base      (make-cfg nil)
+        template  (get-in base [::jobs/defs :echo])
+        cfg       (assoc base ::jobs/defs
+                         {:offload-file-data-history (assoc template ::jobs/name :offload-file-data-history
+                                                            ::jobs/handler offload)
+                          :storage-pending-gc (assoc template ::jobs/name :storage-pending-gc
+                                                     ::jobs/handler (fn [_ _] {}))})
+        submit    (fn [job priority]
+                    (jobs/submit cfg {::jobs/name job
+                                      ::jobs/queue :maintenance
+                                      ::jobs/params {:kind :test :id (uuid/next)}
+                                      ::jobs/priority priority}))
+        options   [::wrk/queue ::wrk/parallelism ::wrk/job-names]
+        general   (get main/worker-config [:app.main/maintenance ::wrk/runner])
+        reserved  (get main/worker-config [:app.main/maintenance-cleanup ::wrk/runner])]
+    (t/is (= :maintenance (::wrk/queue general) (::wrk/queue reserved)))
+    (when (and general reserved)
+      (let [first-id (submit :offload-file-data-history 50)]
+        (with-component ::wrk/runner (merge cfg (select-keys general options))
+          (fn []
+            (try
+              (t/is (true? (await-value started)))
+              ;; Even a higher-priority offload cannot take the reserved slot.
+              (let [second-id (submit :offload-file-data-history 150)
+                    clean-id  (submit :storage-pending-gc 100)]
+                (with-component ::wrk/runner (merge cfg (select-keys reserved options))
+                  (fn []
+                    (await-status cfg clean-id "completed")
+                    (t/is (= "running" (:status (jobs/get-job cfg first-id))))
+                    (t/is (= "new" (:status (jobs/get-job cfg second-id))))))
+                (deliver release true)
+                (await-status cfg first-id "completed")
+                (await-status cfg second-id "completed"))
+              (finally
+                (deliver release true)))))))))
 
 (t/deftest terminal-hook-assertion-does-not-stop-the-reconciler
   (let [bad-id  (atom nil)

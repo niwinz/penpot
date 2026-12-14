@@ -1047,13 +1047,16 @@
           ::jobs/dedupe true}
 
          {:cron #penpot/cron "0 0 0 * * ?" ;; daily
-          :job :storage-gc-deleted}
+          :job :storage-gc-deleted
+          :queue :maintenance}
 
          {:cron #penpot/cron "0 0 0 * * ?" ;; daily
-          :job :storage-gc-touched}
+          :job :storage-gc-touched
+          :queue :maintenance}
 
          {:cron #penpot/cron "0 0 0 * * ?" ;; daily
-          :job :storage-pending-gc}
+          :job :storage-pending-gc
+          :queue :maintenance}
 
          {:cron #penpot/cron "0 0 0 * * ?" ;; daily
           :job :jobs-gc
@@ -1081,6 +1084,16 @@
          (when (contains? cf/flags :audit-log-gc)
            {:cron #penpot/cron "45 */5 * * * ?" ;; every 5m
             :job :audit-log-gc})]))
+
+(def ^:private maintenance-runner-config
+  {::wrk/parallelism 1
+   ::wrk/queue       :maintenance
+   ::wrk/tenant      (cf/get :tenant)
+   ::jobs/defs       (ig/ref ::jobs/defs)
+   ::mtx/metrics     (ig/ref ::mtx/metrics)
+   ::db/pool         (ig/ref ::db/pool)
+   ::mbus/msgbus     (ig/ref ::mbus/msgbus)
+   ::objects-gc-retirement (ig/ref :app.tasks.objects-gc-retirement/retirement)})
 
 (def worker-config
   {:app.tasks.objects-gc-retirement/retirement
@@ -1151,15 +1164,14 @@
     ::mbus/msgbus     (ig/ref ::mbus/msgbus)
     ::objects-gc-retirement (ig/ref :app.tasks.objects-gc-retirement/retirement)}
 
-   [::file-data-tiering ::wrk/runner]
-   {::wrk/parallelism 1
-    ::wrk/queue       :file-data-tiering
-    ::wrk/tenant      (cf/get :tenant)
-    ::jobs/defs       (ig/ref ::jobs/defs)
-    ::mtx/metrics     (ig/ref ::mtx/metrics)
-    ::db/pool         (ig/ref ::db/pool)
-    ::mbus/msgbus     (ig/ref ::mbus/msgbus)
-    ::objects-gc-retirement (ig/ref :app.tasks.objects-gc-retirement/retirement)}
+   [::maintenance ::wrk/runner]
+   maintenance-runner-config
+
+   ;; A long upload must not hold the only slot available to cleanup.
+   [::maintenance-cleanup ::wrk/runner]
+   (assoc maintenance-runner-config ::wrk/job-names
+          #{:purge-file-snapshot :purge-fragment
+            :storage-gc-deleted :storage-gc-touched :storage-pending-gc})
 
    [::purge ::wrk/runner]
    {::wrk/parallelism (cf/get :worker-purge-parallelism 1)

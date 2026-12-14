@@ -1019,7 +1019,7 @@ When upgrading from the previous implementation of `storage-pending-gc`:
 
 1. Pause the old scheduler and stop manual invocations. Prevent old workers from claiming more cleanup jobs and let active runs finish, including runs that already removed their database rows but are still deleting blobs.
 2. Stop admission of old uploads and let active uploads finish. Update every backend that can upload objects and every worker that can consume the cleanup queue. Keep updated workers stopped or start the backend with `disable-backend-worker` in `PENPOT_FLAGS` until the old processes have drained.
-3. Resume cleanup only after the last old uploader and cleanup run has stopped. The job keeps its name; an existing queued job can run on a compatible updated worker without being renamed or requeued.
+3. Resume cleanup only after the last old uploader and cleanup run has stopped. The job keeps its name. If the target moves these jobs to `:maintenance`, follow the [maintenance queue handover](https://github.com/penpot/penpot/blob/develop/operations/2.21.0-unified.md#switch-to-the-maintenance-queue) before starting its workers.
 
 ### File Data Storage
 
@@ -1044,7 +1044,7 @@ PENPOT_FILE_DATA_BACKEND: db
 
 Once enabled, the daily scheduler can admit canonical history at least one hour after creation, including history of recently edited files. It skips expired snapshots and files in a deleted hierarchy. It does not move the current file or its fragments, and it does not change any retention deadlines. Jobs move each payload separately and recheck its eligibility before replacing the PostgreSQL copy. If a selected row changes or disappears, or storage GC marks the upload first, the job does not attach the upload.
 
-The scheduler can admit every eligible payload in its first pass. Check expected load and storage capacity before upgrading with the flag already enabled, or leave it off until the environment is ready. Turning it off stops new admissions and queued moves, not reads of payloads already moved.
+The scheduler can admit every eligible payload in its first pass. Check expected load and storage capacity before upgrading with the flag already enabled, or leave it off until the environment is ready. The shared `:maintenance` queue prioritizes storage, snapshot and fragment cleanup over offload and reserves a slot per worker process for cleanup. Turning the flag off stops new offload admissions and queued moves, not cleanup or reads of payloads already moved.
 
 If a valid `file-data` storage object receives a touch after it is marked for deletion, `storage-gc-touched` clears the touch without changing the deletion deadline. It skips already marked objects from other buckets.
 
