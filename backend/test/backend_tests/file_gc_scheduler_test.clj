@@ -20,6 +20,11 @@
   (:id (th/create-file* i {:profile-id (:id profile)
                            :project-id (:default-project-id profile)})))
 
+(defn- get-media-checks
+  []
+  (th/db-exec! ["SELECT *, xmin::text AS row_xid, ctid::text AS row_tid
+                   FROM file_gc_pending WHERE gc = 'media' ORDER BY file_id"]))
+
 (t/deftest the-scheduler-admits-only-due-checks-and-retries-terminal-jobs
   (let [profile (th/create-profile* 1)
         due     (create-file 1 profile)
@@ -57,12 +62,73 @@
         due     (ct/in-past "1h")]
     (th/db-insert! :file-gc-pending {:file-id file-id :gc "media" :next-attempt-at due})
     (th/db-insert! :file-gc-pending {:file-id file-id :gc "fragments" :next-attempt-at due})
-    (binding [cf/flags (-> cf/flags (disj :feature-fdata-pointer-map) (conj :file-media-gc))]
-      (th/run-task! :file-gc-scheduler {})
-      (th/run-task! :file-gc-scheduler {}))
+    (binding [cf/flags (disj cf/flags :feature-fdata-pointer-map :file-media-gc)]
+      (th/run-task! :file-gc-scheduler)
+      (t/is (empty? (th/db-exec! ["SELECT id FROM job"])))
+      (binding [cf/flags (conj cf/flags :file-media-gc)]
+        (th/run-task! :file-gc-scheduler)
+        (th/run-task! :file-gc-scheduler)))
     (let [[job :as jobs] (th/db-query :job {:status "new"})]
       (t/is (= 1 (count jobs)))
       (t/is (= "file-media-gc" (:name job)))
       (t/is (= {:file-id (str file-id)} (:params (jobs/get-job th/*system* (:id job)))))
       (t/is (:exclusive job))
       (t/is (= 2 (count (th/db-query :file-gc-pending {:file-id file-id})))))))
+
+(t/deftest multiple-physical-files-block-media-but-not-fragment-admission
+  (let [profile   (th/create-profile* 1)
+        first-id  (create-file 1 profile)
+        second-id (create-file 2 profile)
+        due       (ct/in-past "1h")]
+    (th/db-insert! :file-gc-pending {:file-id first-id :gc "media" :next-attempt-at due})
+    (th/db-insert! :file-gc-pending {:file-id second-id :gc "media" :next-attempt-at due})
+    (th/db-insert! :file-gc-pending {:file-id first-id :gc "fragments" :next-attempt-at due})
+    (let [checks (get-media-checks)]
+      (binding [cf/flags (conj cf/flags :feature-fdata-pointer-map :file-media-gc)]
+        (th/run-task! :file-gc-scheduler)
+        (th/run-task! :file-gc-scheduler))
+      (t/is (= [{:name "file-fragments-gc" :label (str first-id)}]
+               (th/db-exec! ["SELECT name, label FROM job"])))
+      (t/is (= checks (get-media-checks))))))
+
+(t/deftest trashed-second-file-blocks-media-admission-until-purged
+  (let [profile    (th/create-profile* 1)
+        file-id    (create-file 1 profile)
+        trashed-id (create-file 2 profile)
+        due        (ct/in-past "1h")]
+    (th/db-update! :file {:deleted-at due} {:id trashed-id})
+    (th/db-insert! :file-gc-pending {:file-id file-id :gc "media" :next-attempt-at due})
+    (th/db-insert! :file-gc-pending {:file-id trashed-id :gc "media" :next-attempt-at due})
+    (binding [cf/flags (conj cf/flags :file-media-gc)]
+      (let [checks (get-media-checks)]
+        (th/run-task! :file-gc-scheduler)
+        (th/run-task! :file-gc-scheduler)
+        (t/is (empty? (th/db-query :job {:name "file-media-gc"})))
+        (t/is (= checks (get-media-checks)))
+
+        (t/is (= {:deleted true} (:result (th/run-file-purge trashed-id))))
+
+        (th/run-task! :file-gc-scheduler)
+        (th/run-task! :file-gc-scheduler)
+        (t/is (= [{:label (str file-id) :status "new"}]
+                 (th/db-exec! ["SELECT label, status FROM job WHERE name = 'file-media-gc'"])))
+        (t/is (= (filterv #(= file-id (:file-id %)) checks) (get-media-checks)))))))
+
+(t/deftest media-admission-requires-a-due-check-on-a-live-path
+  (let [profile    (th/create-profile* 1)
+        project-id (:default-project-id profile)
+        file-id    (create-file 1 profile)
+        check      {:file-id file-id :gc "media"}
+        due        (ct/in-past "1h")]
+    (th/db-insert! :file-gc-pending (assoc check :next-attempt-at (ct/in-future "1h")))
+    (binding [cf/flags (conj cf/flags :file-media-gc)]
+      (th/run-task! :file-gc-scheduler)
+      (t/is (empty? (th/db-query :job {:name "file-media-gc"})))
+      (th/db-update! :file-gc-pending {:next-attempt-at due} check)
+      (th/db-update! :project {:deleted-at due} {:id project-id})
+      (th/run-task! :file-gc-scheduler)
+      (t/is (empty? (th/db-query :job {:name "file-media-gc"})))
+      (th/db-update! :project {:deleted-at nil} {:id project-id})
+      (th/run-task! :file-gc-scheduler)
+      (t/is (= [{:label (str file-id)}]
+               (th/db-exec! ["SELECT label FROM job WHERE name = 'file-media-gc'"]))))))

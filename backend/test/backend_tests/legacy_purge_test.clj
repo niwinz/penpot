@@ -465,7 +465,7 @@
     (t/is (= {:deleted true} (run-reason-purge :file (:id unrelated))))
     (t/is (nil? (run-reason-purge :project project-id)))
     (t/is (nil? (run-reason-purge :team team-id)))
-    (t/is (= {:processed 0} (th/run-task! :purge-file-media-objects)))
+    (t/is (= 0 (:processed (th/run-task! :purge-file-media-objects))))
     (t/is (= {:scheduled 0} (th/run-task! :file-snapshots-gc)))
     (t/is (= {:admitted 0} (th/run-task! :purge-team-font-variant-scheduler)))
     (t/is (some? (find-file (:id file))))

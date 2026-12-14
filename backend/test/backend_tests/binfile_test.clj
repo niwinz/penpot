@@ -16,6 +16,7 @@
    [app.common.files.tokens :as cfo]
    [app.common.files.validate :as cfv]
    [app.common.geom.matrix :as gmt]
+   [app.common.json :as cjson]
    [app.common.thumbnails :as thc]
    [app.common.time :as ct]
    [app.common.types.shape :as cts]
@@ -43,6 +44,7 @@
    [datoteka.io :as io]
    [yetti.response :as yres])
   (:import
+   com.github.luben.zstd.ZstdInputStream
    java.io.ByteArrayInputStream
    java.io.ByteArrayOutputStream
    java.io.DataInputStream
@@ -2994,6 +2996,38 @@
        :object mobj}])
 
     (dissoc file :data)))
+
+(def ^:private legacy-media-columns
+  #{:id :file-id :created-at :deleted-at :name :width :height :mtype
+    :media-id :thumbnail-id :is-local})
+
+(t/deftest v1-export-keeps-the-legacy-media-insert-contract
+  (let [file   (prepare-file-with-media (th/create-profile* 1))
+        output (tmp/tempfile :suffix ".penpot")]
+    (v1/export-files! (assoc th/*system* ::bfc/file-ids #{(:id file)}) output)
+    (binding [v1/*position* (atom 0)]
+      (with-open [input (io/input-stream output)]
+        (t/is (= :v1 (v1/read-header! input)))
+        (with-open [input (DataInputStream. (ZstdInputStream. input))]
+          (t/is (= :v1/metadata (v1/read-label! input)))
+          (v1/read-obj! input)
+          (t/is (= :v1/files (v1/read-label! input)))
+          (v1/read-obj! input)
+          (let [[media :as rows] (v1/read-obj! input)]
+            (t/is (= 1 (count rows)))
+            (t/is (uuid? (:media-id media)))
+            (t/is (every? legacy-media-columns (keys media)))))))))
+
+(t/deftest v3-export-keeps-the-legacy-media-insert-contract
+  (let [file    (prepare-file-with-media (th/create-profile* 1))
+        media   (first (th/db-query :file-media-object {:file-id (:id file)}))
+        output  (export-file file)
+        path    (str "files/" (:id file) "/media/" (:id media) ".json")]
+    (with-open [zip   (ZipFile. (.toFile ^java.nio.file.Path output))
+                input (.getInputStream zip (.getEntry zip path))]
+      (let [decoded (v3/decode-media (json/read-str (slurp input) :key-fn cjson/read-kebab-key))]
+        (t/is (= (:media-id media) (:media-id decoded)))
+        (t/is (every? legacy-media-columns (keys decoded)))))))
 
 (t/deftest import-rejects-oversized-object
   ;; import must reject storage objects exceeding default-max-binary-entry-size

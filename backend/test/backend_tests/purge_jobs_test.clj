@@ -231,7 +231,7 @@
         (t/is (= {:admitted 0} (th/run-task! :purge-file-scheduler)))
         (t/is (= {:deleted false} (th/run-legacy-purge :file file-id)))
         (t/is (= {:processed 0} (th/run-task! :file-assets-gc)))
-        (t/is (= {:processed 0} (th/run-task! :purge-file-media-objects)))
+        (t/is (= 0 (:processed (th/run-task! :purge-file-media-objects))))
         (t/is (some? (find-file file-id)))
         (t/is (some? (th/db-get :file-media-object {:file-id file-id} {::db/remove-deleted false})))
         (t/is (= {:deleted true} (:result (execute job-id))))

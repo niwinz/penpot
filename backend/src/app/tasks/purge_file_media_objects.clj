@@ -9,22 +9,18 @@
    [app.common.logging :as l]
    [app.common.schema :as sm]
    [app.common.time :as ct]
-   [app.config :as cf]
    [app.db :as db]
-   [app.features.file-media-gc :as media-gc]
    [app.jobs :as jobs]
    [app.storage :as sto]
    [app.tasks.legacy-purge :as legacy-purge]
    [app.tasks.purge-storage :as storage]
-   [clojure.set :as set]
    [integrant.core :as ig]))
 
 (defn- get-page
-  [cfg cutoff chunk-size purge-gc? cursor]
-  (let [sql (str "SELECT id, file_id, deleted_at, gc_marked
+  [cfg cutoff chunk-size cursor]
+  (let [sql (str "SELECT id, file_id, deleted_at
                     FROM file_media_object
                    WHERE deleted_at <= ?"
-                 (when-not purge-gc? " AND NOT gc_marked")
                  (when cursor " AND (deleted_at, id) > (?, ?)")
                  " ORDER BY deleted_at, id LIMIT ?")]
     (db/exec! cfg (cond-> [sql cutoff]
@@ -34,18 +30,17 @@
 (def ^:private sql:lock-media
   "SELECT id FROM file_media_object
     WHERE id = ANY(?::uuid[]) AND file_id = ANY(?::uuid[])
-      AND deleted_at <= ? AND gc_marked = ?
+       AND deleted_at <= ?
     ORDER BY id
       FOR UPDATE SKIP LOCKED")
 
 (defn- get-locked-ids
-  [conn cutoff file-ids ids gc-marked]
+  [conn cutoff file-ids ids]
   (into #{} (map :id)
         (db/exec! conn [sql:lock-media
                         (db/create-array conn "uuid" ids)
                         (db/create-array conn "uuid" file-ids)
-                        cutoff
-                        gc-marked])))
+                        cutoff])))
 
 (def ^:private sql:delete-media
   "DELETE FROM file_media_object WHERE id = ANY(?::uuid[])
@@ -53,95 +48,72 @@
 
 (defn- delete-media
   [{:keys [::db/conn] :as cfg} ids]
-  (when (seq ids)
-    (db/exec-one! conn ["SET LOCAL rules.deletion_protection TO off"])
-    (let [deleted (db/exec! conn [sql:delete-media (db/create-array conn "uuid" ids)])
-          refs    (into #{} (comp (mapcat (juxt :media-id :thumbnail-id)) (remove nil?)) deleted)]
-      (when (seq refs)
-        (storage/touch-released cfg refs))
-      (count deleted))))
+  (db/exec-one! conn ["SET LOCAL rules.deletion_protection TO off"])
+  (let [deleted (db/exec! conn [sql:delete-media (db/create-array conn "uuid" ids)])
+        refs    (into #{} (comp (mapcat (juxt :media-id :thumbnail-id)) (remove nil?)) deleted)]
+    (when (seq refs)
+      (storage/touch-released cfg refs))
+    (count deleted)))
 
-(defn- purge-legacy
+(defn- purge-batch
   [cfg cutoff rows]
   (db/tx-run! cfg
               (fn [{:keys [::db/conn] :as cfg}]
                 (db/exec-one! conn ["SET LOCAL lock_timeout = '3s'"])
-                ;; Lock the same live paths as file-assets-gc before taking child locks.
-                (when-let [allowed (seq (legacy-purge/get-unblocked-rows cfg :file :file-id rows))]
-                  (let [files (into #{} (map :file-id) allowed)
-                        ids   (get-locked-ids conn cutoff files (map :id allowed) false)]
-                    (when (seq ids)
-                      (when-let [job-id jobs/*job-id*]
-                        (jobs/protect-attempt cfg job-id))
-                      (delete-media cfg ids)))))))
-
-(def ^:private sql:clear-gc-marks
-  "UPDATE file_media_object SET deleted_at = NULL, gc_marked = false
-    WHERE id = ANY(?::uuid[]) AND gc_marked")
-
-(defn- purge-marked
-  [cfg cutoff file-id rows]
-  (when-let [source (when (media-gc/sole-file? cfg file-id)
-                      (media-gc/read-main cfg file-id))]
-    (media-gc/with-locked-scope
-      cfg source
-      (fn [{:keys [::db/conn] :as cfg} _file]
-        (let [ids (get-locked-ids conn cutoff [file-id] (map :id rows) true)]
-          (when (seq ids)
-            (let [{:keys [complete used]} (media-gc/get-historical-uses cfg ids)
-                  used                    (set/intersection ids (set/union (:media-ids source) used))
-                  unused                  (when complete (set/difference ids used))]
-              (when (or (seq used) (seq unused))
-                (when-let [job-id jobs/*job-id*]
-                  (jobs/protect-attempt cfg job-id))
-                (when (seq used)
-                  (db/exec-one! conn [sql:clear-gc-marks (db/create-array conn "uuid" used)]))
-                (delete-media cfg unused)))))))))
+                ;; Preserve restore eligibility before taking child locks.
+                (let [allowed (legacy-purge/get-unblocked-rows cfg :file :file-id rows)
+                      ids     (when (seq allowed)
+                                (get-locked-ids conn cutoff (into #{} (map :file-id) allowed)
+                                                (map :id allowed)))
+                      deleted (if (seq ids)
+                                (do
+                                  (when-let [job-id jobs/*job-id*]
+                                    (jobs/protect-attempt cfg job-id))
+                                  (delete-media cfg ids))
+                                0)]
+                  {:processed deleted
+                   :path-skipped (- (count rows) (count allowed))
+                   :row-skipped (- (count allowed) deleted)}))))
 
 (defn- run-batch
-  [cfg rows file-id f]
+  [cfg cutoff rows]
   (jobs/heartbeat cfg)
   (try
-    (or (f) 0)
+    (purge-batch cfg cutoff rows)
     (catch Exception cause
       (when (or (instance? InterruptedException cause)
                 (= :interrupt (:type (ex-data cause))))
         (throw cause))
       (l/err :hint "error purging file media batch, deferring it"
-             :file-id file-id
              :chunk-size (count rows)
              :cause cause)
-      0)))
-
-(defn- purge-page
-  [cfg cutoff page]
-  (let [{marked true legacy false} (group-by :gc-marked page)
-        deleted (if (seq legacy)
-                  (run-batch cfg legacy nil #(purge-legacy cfg cutoff legacy))
-                  0)]
-    (reduce-kv (fn [total file-id rows]
-                 (+ total (run-batch cfg rows file-id #(purge-marked cfg cutoff file-id rows))))
-               deleted
-               (group-by :file-id marked))))
+      {:batch-deferred (count rows)})))
 
 (defn- execute
   [cfg {:keys [chunk-size] :or {chunk-size 100}}]
-  (let [cfg       (db/own-transaction cfg)
-        cutoff    (ct/now)
-        purge-gc? (contains? cf/flags :file-media-gc-purge)]
+  (let [cfg    (db/own-transaction cfg)
+        cutoff (ct/now)]
     (loop [cursor nil
-           total  0]
-      (let [page (get-page cfg cutoff chunk-size purge-gc? cursor)]
+           total  {:processed 0 :examined 0 :path-skipped 0 :row-skipped 0 :batch-deferred 0}]
+      (let [page (get-page cfg cutoff chunk-size cursor)]
         (if (seq page)
-          (let [total (+ total (purge-page cfg cutoff page))]
+          (let [total (merge-with + total (assoc (run-batch cfg cutoff page) :examined (count page)))]
             (if (< (count page) chunk-size)
-              {:processed total}
+              total
               (recur (peek page) total)))
-          {:processed total})))))
+          total)))))
 
 (def ^:private schema:params
   [:map {:closed true}
    [:chunk-size {:optional true} [:int {:min 1 :max 100}]]])
+
+(def ^:private schema:result
+  [:map
+   [:processed :int]
+   [:examined :int]
+   [:path-skipped :int]
+   [:row-skipped :int]
+   [:batch-deferred :int]])
 
 (defmethod ig/assert-key ::job-def
   [_ cfg]
@@ -152,7 +124,7 @@
   [_ cfg]
   {::jobs/name          :purge-file-media-objects
    ::jobs/schema        schema:params
-   ::jobs/result-schema [:map [:processed :int]]
+   ::jobs/result-schema schema:result
    ::jobs/handler       (fn [_ params] (execute cfg params))
    ::jobs/decoder       (sm/decoder schema:params sm/json-transformer)
    ::jobs/validator     (sm/validator schema:params)})

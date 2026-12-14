@@ -11,10 +11,10 @@
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
-   [app.features.file-changes :as fchanges]
    [app.features.file-media-gc :as media-gc]
    [app.jobs :as jobs]
    [app.storage :as sto]
+   [app.tasks.purge-file-media-objects :as purge]
    [app.tasks.purge-storage :as purge-storage]
    [app.util.blob :as blob]
    [backend-tests.helpers :as th]
@@ -36,10 +36,10 @@
                          :bucket bucket})))
 
 (defn- create-media
-  [file-id media-id thumbnail-id deadline gc-marked]
+  [file-id media-id thumbnail-id deadline]
   (let [{:keys [id]} (th/create-file-media-object* {:file-id file-id :media-id media-id})]
     (th/db-update! :file-media-object
-                   {:thumbnail-id thumbnail-id :deleted-at deadline :gc-marked gc-marked}
+                   {:thumbnail-id thumbnail-id :deleted-at deadline}
                    {:id id})
     id))
 
@@ -63,31 +63,37 @@
         data (blob/decode (:data (th/db-get :file-data key)))]
     (th/db-update! :file-data {:data (blob/encode (assoc data :media {media-id {}}))} key)))
 
-(defn- create-snapshot
-  [file-id revn data]
-  (let [id (uuid/next)]
-    (th/db-insert! :file-change {:file-id file-id :id id :revn revn
-                                 :kind fchanges/snapshot-kind :label "snapshot"})
-    (th/db-insert! :file-data {:file-id file-id :id id :type "snapshot"
-                               :backend "db" :data (blob/encode data)})
-    id))
+(defn- sweep-result
+  [processed examined & {:as outcomes}]
+  (merge {:processed processed :examined examined :path-skipped 0 :row-skipped 0 :batch-deferred 0}
+         outcomes))
 
-(t/deftest a-claimed-sweep-purges-legacy-pages-with-the-gc-flag-off
-  (let [file-id (create-file (th/create-profile* 1) 1)
+(t/deftest a-claimed-sweep-consumes-old-and-new-deadlines-with-marking-off
+  (let [profile (th/create-profile* 1)
+        file-id (create-file profile 1)
         blob-id (create-object "file-media-object")
         due     (ct/in-past "1h")
-        legacy  (vec (repeatedly 3 #(create-media file-id blob-id nil due false)))
-        marked  (create-media file-id blob-id nil due true)
-        future  (create-media file-id blob-id nil (ct/in-future "1h") false)
-        job-id  (submit-purge {:chunk-size 1})]
-    (binding [cf/flags (disj cf/flags :file-media-gc-purge)]
-      (let [{:keys [status result]} (th/execute-job th/*system* {:id job-id})]
-        (t/is (= "completed" status))
-        (t/is (= {:processed 3} result))))
-    (t/is (every? (comp nil? get-media) legacy))
-    (t/is (true? (:gc-marked (get-media marked))))
-    (t/is (some? (get-media future)))
-    (t/is (= [job-id] (mapv :id (th/db-exec! ["SELECT id FROM job"]))))))
+        old     (ct/in-past "72h")
+        legacy  (vec (repeatedly 3 #(create-media file-id blob-id nil due)))
+        unused  (create-media file-id blob-id nil nil)]
+    (th/db-update! :file {:modified-at old} {:id file-id})
+    (th/db-update! :file-media-object {:created-at old} {:id unused})
+    (th/db-insert! :file-gc-pending {:file-id file-id :gc "media" :next-attempt-at old})
+    (binding [cf/flags (conj cf/flags :file-media-gc :file-media-gc-mark)]
+      (t/is (= 1 (:marked (th/run-task! :file-media-gc {:file-id file-id})))))
+    (t/is (some? (:deleted-at (get-media unused))))
+    (create-file profile 2)
+    (let [future-id (create-media file-id blob-id nil (ct/in-future "1h"))
+          job-id    (submit-purge {:chunk-size 1})]
+      (binding [cf/flags (disj cf/flags :file-media-gc :file-media-gc-mark)]
+        (with-redefs [media-gc/read-main (fn [& _] (throw (AssertionError. "purge opened main")))
+                      media-gc/get-historical-uses (fn [& _] (throw (AssertionError. "purge read history")))]
+          (let [{:keys [status result]} (th/execute-job th/*system* {:id job-id})]
+            (t/is (= "completed" status))
+            (t/is (= (sweep-result 4 4) result)))))
+      (t/is (every? (comp nil? get-media) (conj legacy unused)))
+      (t/is (some? (get-media future-id)))
+      (t/is (= [job-id] (mapv :id (th/db-exec! ["SELECT id FROM job"])))))))
 
 (t/deftest file-assets-gc-purges-both-thumbnail-types-but-no-media
   (let [file-id   (create-file (th/create-profile* 1) 1)
@@ -95,19 +101,16 @@
         media-id  (create-object "file-media-object")
         thumb-id  (create-object "file-thumbnail")
         object-id (create-object "file-object-thumbnail")
-        legacy    (create-media file-id media-id nil due false)
-        marked    (create-media file-id media-id nil due true)
+        marked    (create-media file-id media-id nil due)
         file-key  {:file-id file-id :revn 1}
         shape-key {:file-id file-id :object-id "frame-1"}]
     (th/db-insert! :file-thumbnail (assoc file-key :media-id thumb-id :deleted-at due))
     (th/db-insert! :file-tagged-object-thumbnail (assoc shape-key :media-id object-id :deleted-at due))
-    (binding [cf/flags (conj cf/flags :file-media-gc-purge)]
-      (t/is (= {:processed 2} (th/run-task! :file-assets-gc))))
+    (t/is (= {:processed 2} (th/run-task! :file-assets-gc)))
     (t/is (nil? (th/db-get :file-thumbnail file-key {::db/remove-deleted false})))
     (t/is (nil? (th/db-get :file-tagged-object-thumbnail shape-key {::db/remove-deleted false})))
     (t/is (some? (get-touched-at thumb-id)))
     (t/is (some? (get-touched-at object-id)))
-    (t/is (some? (get-media legacy)))
     (t/is (some? (get-media marked)))
     (t/is (nil? (get-touched-at media-id)))))
 
@@ -115,29 +118,32 @@
   (let [file-id (create-file (th/create-profile* 1) 1)
         base-id (create-object "file-media-object")
         failed  (create-object "file-media-object")
-        first   (create-media file-id base-id nil (ct/in-past "3h") false)
-        middle  (create-media file-id failed nil (ct/in-past "2h") false)
-        last    (create-media file-id base-id nil (ct/in-past "1h") false)
+        first   (create-media file-id base-id nil (ct/in-past "3h"))
+        middle  (create-media file-id failed nil (ct/in-past "2h"))
+        last    (create-media file-id base-id nil (ct/in-past "1h"))
+        job-id  (submit-purge {:chunk-size 1})
         touch   purge-storage/touch-released]
     (with-redefs [purge-storage/touch-released
                   (fn [cfg ids]
                     (touch cfg ids)
                     (when (contains? ids failed)
                       (throw (ex-info "storage touch failed" {}))))]
-      (t/is (= {:processed 2} (th/run-task! :purge-file-media-objects {:chunk-size 1}))))
+      (let [{:keys [status result]} (th/execute-job th/*system* {:id job-id})]
+        (t/is (= "completed" status))
+        (t/is (= (sweep-result 2 3 :batch-deferred 1) result))))
     (t/is (nil? (get-media first)))
     (t/is (some? (get-media middle)))
     (t/is (nil? (get-media last)))
     (t/is (nil? (get-touched-at failed)))
-    (t/is (= {:processed 1} (th/run-task! :purge-file-media-objects)))
+    (t/is (= (sweep-result 1 1) (th/run-task! :purge-file-media-objects)))
     (t/is (nil? (get-media middle)))
     (t/is (some? (get-touched-at failed)))))
 
 (t/deftest losing-the-attempt-between-batches-leaves-the-next-batch-unchanged
   (let [file-id (create-file (th/create-profile* 1) 1)
-        first   (create-media file-id (create-object "file-media-object") nil (ct/in-past "2h") false)
+        first   (create-media file-id (create-object "file-media-object") nil (ct/in-past "2h"))
         blob-id (create-object "file-media-object")
-        second  (create-media file-id blob-id nil (ct/in-past "1h") false)
+        second  (create-media file-id blob-id nil (ct/in-past "1h"))
         params  {:chunk-size 1}
         job-id  (submit-purge params)
         touch   purge-storage/touch-released]
@@ -157,8 +163,8 @@
 (t/deftest an-interrupted-batch-does-not-continue-the-sweep
   (let [file-id (create-file (th/create-profile* 1) 1)
         blob-id (create-object "file-media-object")
-        first   (create-media file-id blob-id nil (ct/in-past "2h") false)
-        second  (create-media file-id blob-id nil (ct/in-past "1h") false)
+        first   (create-media file-id blob-id nil (ct/in-past "2h"))
+        second  (create-media file-id blob-id nil (ct/in-past "1h"))
         stops   (InterruptedException. "stop purge")]
     (with-redefs [purge-storage/touch-released (fn [_ _] (throw stops))]
       (t/is (identical? stops (ex/try! (th/run-task! :purge-file-media-objects {:chunk-size 1})))))
@@ -170,11 +176,10 @@
   (let [file-id  (create-file (th/create-profile* 1) 1)
         blob-id  (create-object "file-media-object")
         thumb-id (create-object "file-media-object")
-        marked   (create-media file-id blob-id thumb-id (ct/in-past "1h") true)
-        sibling  (create-media file-id blob-id thumb-id nil false)]
+        marked   (create-media file-id blob-id thumb-id (ct/in-past "1h"))
+        sibling  (create-media file-id blob-id thumb-id nil)]
     (publish-main-media file-id sibling)
-    (binding [cf/flags (conj cf/flags :file-media-gc-purge)]
-      (t/is (= {:processed 1} (th/run-task! :purge-file-media-objects))))
+    (t/is (= (sweep-result 1 1) (th/run-task! :purge-file-media-objects)))
     (t/is (not= marked sibling))
     (t/is (nil? (get-media marked)))
     (t/is (some? (get-media sibling)))
@@ -190,97 +195,70 @@
         (t/is (bytes? (sto/get-object-bytes storage media)))
         (t/is (bytes? (sto/get-object-bytes storage thumb)))))))
 
-(t/deftest a-main-use-clears-a-gc-mark-without-touching-storage
-  (let [file-id (create-file (th/create-profile* 1) 1)
-        blob-id (create-object "file-media-object")
-        marked  (create-media file-id blob-id nil (ct/in-past "1h") true)]
-    (publish-main-media file-id marked)
-    (binding [cf/flags (conj cf/flags :file-media-gc-purge)]
-      (t/is (= {:processed 0} (th/run-task! :purge-file-media-objects))))
-    (t/is (false? (:gc-marked (get-media marked))))
-    (t/is (nil? (:deleted-at (get-media marked))))
+(t/deftest empty-sweep-reports-zero-examined
+  (let [job-id (submit-purge {})]
+    (t/is (= (sweep-result 0 0) (:result (th/execute-job th/*system* {:id job-id}))))))
+
+(t/deftest a-path-trashed-after-discovery-protects-due-media
+  (let [file-id     (create-file (th/create-profile* 1) 1)
+        blob-id     (create-object "file-media-object")
+        marked      (create-media file-id blob-id nil (ct/in-past "1h"))
+        purge-batch @#'purge/purge-batch
+        job-id      (submit-purge {})]
+    (with-redefs-fn {#'purge/purge-batch
+                     (fn [cfg cutoff rows]
+                       (th/db-update! :file {:deleted-at (ct/in-future "1h")} {:id file-id})
+                       (purge-batch cfg cutoff rows))}
+      #(t/is (= (sweep-result 0 1 :path-skipped 1)
+                (:result (th/execute-job th/*system* {:id job-id})))))
+    (t/is (some? (get-media marked)))
     (t/is (nil? (get-touched-at blob-id)))))
 
-(t/deftest an-unproven-scope-keeps-gc-marks-without-reading-main
-  (let [profile  (th/create-profile* 1)
-        file-id  (create-file profile 1)
-        another  (create-file profile 2)
-        blob-id  (create-object "file-media-object")
-        marked   (create-media file-id blob-id nil (ct/in-past "1h") true)
-        deadline (:deleted-at (get-media marked))]
-    (publish-main-media another marked)
-    (binding [cf/flags (conj cf/flags :file-media-gc-purge)]
-      (with-redefs [media-gc/read-main (fn [_ _] (t/is false "unproven scope should not read main"))]
-        (t/is (= {:processed 0} (th/run-task! :purge-file-media-objects)))))
-    (t/is (true? (:gc-marked (get-media marked))))
-    (t/is (= deadline (:deleted-at (get-media marked))))
+(t/deftest a-deadline-moved-after-discovery-no-longer-qualifies
+  (let [file-id     (create-file (th/create-profile* 1) 1)
+        blob-id     (create-object "file-media-object")
+        marked      (create-media file-id blob-id nil (ct/in-past "1h"))
+        purge-batch @#'purge/purge-batch]
+    (with-redefs-fn {#'purge/purge-batch
+                     (fn [cfg cutoff rows]
+                       (th/db-update! :file-media-object {:deleted-at (ct/in-future "1h")} {:id marked})
+                       (purge-batch cfg cutoff rows))}
+      #(t/is (= (sweep-result 0 1 :row-skipped 1) (th/run-task! :purge-file-media-objects))))
+    (t/is (some? (get-media marked)))
     (t/is (nil? (get-touched-at blob-id)))))
 
-(t/deftest a-main-rewrite-at-the-same-revision-invalidates-the-sweep-read
-  (let [file-id   (create-file (th/create-profile* 1) 1)
-        blob-id   (create-object "file-media-object")
-        marked    (create-media file-id blob-id nil (ct/in-past "1h") true)
-        deadline  (:deleted-at (get-media marked))
-        read-main media-gc/read-main]
-    (binding [cf/flags (conj cf/flags :file-media-gc-purge)]
-      (with-redefs [media-gc/read-main (fn [cfg file-id]
-                                         (let [source (read-main cfg file-id)]
-                                           (t/is (= #{} (:media-ids source)))
-                                           (publish-main-media file-id marked)
-                                           source))]
-        (t/is (= {:processed 0} (th/run-task! :purge-file-media-objects))))
-      (t/is (true? (:gc-marked (get-media marked))))
-      (t/is (= deadline (:deleted-at (get-media marked))))
-      (t/is (= {:processed 0} (th/run-task! :purge-file-media-objects)))
-      (t/is (false? (:gc-marked (get-media marked))))
-      (t/is (nil? (:deleted-at (get-media marked)))))
-    (t/is (nil? (get-touched-at blob-id)))))
-
-(t/deftest a-fresh-positive-historical-use-clears-only-that-gc-mark
-  (let [file-id    (create-file (th/create-profile* 1) 1)
-        blob-id    (create-object "file-media-object")
-        due        (ct/in-past "1h")
-        used       (create-media file-id blob-id nil due true)
-        uncertain  (create-media file-id blob-id nil due true)
-        deadline   (:deleted-at (get-media uncertain))
-        with-scope media-gc/with-locked-scope]
-    ;; An unindexed payload makes a negative lookup inconclusive. The positive
-    ;; use is indexed after discovery but before the batch enters its write tx.
-    (create-snapshot file-id 1 {})
-    (binding [cf/flags (conj cf/flags :file-media-gc-purge)]
-      (with-redefs [media-gc/with-locked-scope
-                    (fn [cfg source f]
-                      (let [snapshot-id (create-snapshot file-id 2 {:media {used {}}})]
-                        (t/is (:indexed (th/run-task! :index-file-data-refs
-                                                      {:file-id file-id :file-data-id snapshot-id}))))
-                      (with-scope cfg source f))]
-        (t/is (= {:processed 0} (th/run-task! :purge-file-media-objects)))))
-    (t/is (false? (:gc-marked (get-media used))))
-    (t/is (nil? (:deleted-at (get-media used))))
-    (t/is (true? (:gc-marked (get-media uncertain))))
-    (t/is (= deadline (:deleted-at (get-media uncertain))))
+(t/deftest a-media-row-locked-after-discovery-is-skipped
+  (let [file-id     (create-file (th/create-profile* 1) 1)
+        blob-id     (create-object "file-media-object")
+        marked      (create-media file-id blob-id nil (ct/in-past "1h"))
+        purge-batch @#'purge/purge-batch]
+    (with-redefs-fn {#'purge/purge-batch
+                     (fn [cfg cutoff rows]
+                       (db/transact! th/*pool*
+                                     (fn [conn]
+                                       (db/exec-one! conn ["SELECT id FROM file_media_object WHERE id = ? FOR UPDATE" marked])
+                                       (purge-batch cfg cutoff rows))))}
+      #(t/is (= (sweep-result 0 1 :row-skipped 1) (th/run-task! :purge-file-media-objects))))
+    (t/is (some? (get-media marked)))
     (t/is (nil? (get-touched-at blob-id)))))
 
 (t/deftest whole-file-purge-can-win-without-a-second-touch
-  (let [file-id   (create-file (th/create-profile* 1) 1)
-        blob-id   (create-object "file-media-object")
-        due       (ct/in-past "1h")
-        marked    (create-media file-id blob-id nil due true)
-        read-main media-gc/read-main
-        touch     purge-storage/touch-released
-        calls     (atom [])]
-    (binding [cf/flags (conj cf/flags :file-media-gc-purge)]
-      (with-redefs [media-gc/read-main
-                    (fn [cfg id]
-                      (let [source (read-main cfg id)]
-                        (t/is (some? source))
-                        (th/db-update! :file {:deleted-at due} {:id id})
-                        (t/is (= {:deleted true} (:result (th/run-file-purge id))))
-                        source))
-                    purge-storage/touch-released
-                    (fn [cfg ids]
-                      (swap! calls conj ids)
-                      (touch cfg ids))]
-        (t/is (= {:processed 0} (th/run-task! :purge-file-media-objects)))))
+  (let [file-id     (create-file (th/create-profile* 1) 1)
+        blob-id     (create-object "file-media-object")
+        due         (ct/in-past "1h")
+        marked      (create-media file-id blob-id nil due)
+        purge-batch @#'purge/purge-batch
+        touch       purge-storage/touch-released
+        calls       (atom [])]
+    (with-redefs-fn {#'purge/purge-batch
+                     (fn [cfg cutoff rows]
+                       (th/db-update! :file {:deleted-at due} {:id file-id})
+                       (t/is (= {:deleted true} (:result (th/run-file-purge file-id))))
+                       (purge-batch cfg cutoff rows))
+                     #'purge-storage/touch-released
+                     (fn [cfg ids]
+                       (swap! calls conj ids)
+                       (touch cfg ids))}
+      #(t/is (= (sweep-result 0 1 :path-skipped 1) (th/run-task! :purge-file-media-objects))))
     (t/is (nil? (get-media marked)))
     (t/is (= [#{blob-id}] (mapv set @calls)))))

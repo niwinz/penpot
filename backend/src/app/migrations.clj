@@ -613,8 +613,8 @@
    {:name "0182-add-file-data-media-coverage"
     :fn (mg/resource "app/migrations/sql/0182-add-file-data-media-coverage.sql")}
 
-   {:name "0183-add-file-media-gc-mark"
-    :fn (mg/resource "app/migrations/sql/0183-add-file-media-gc-mark.sql")}])
+   {:name "0184-add-file-media-gc-progress"
+    :fn (mg/resource "app/migrations/sql/0184-add-file-media-gc-progress.sql")}])
 
 (defn apply-migrations!
   [pool name migrations]

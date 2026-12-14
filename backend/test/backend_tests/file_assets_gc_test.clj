@@ -56,7 +56,7 @@
         thumb-id  (create-blob :file-media-object)
         expired   (create-media file-a media-id thumb-id (ct/in-past "1h"))
         retained  (create-media file-b media-id nil nil)]
-    (t/is (= {:processed 1} (th/run-task! :purge-file-media-objects)))
+    (t/is (= 1 (:processed (th/run-task! :purge-file-media-objects))))
     (t/is (nil? (get-row :file-media-object expired)))
     (t/is (= media-id (:media-id (get-row :file-media-object retained))))
     (t/is (some? (:touched-at (get-blob media-id))))
@@ -123,7 +123,7 @@
         object  (create-thumbnail :file-tagged-object-thumbnail {:file-id file-id :object-id "frame-1"} blob-id due)]
     (th/db-update! :file {:deleted-at (ct/in-future "1h")} {:id file-id})
     (t/is (= {:processed 0} (th/run-task! :file-assets-gc)))
-    (t/is (= {:processed 0} (th/run-task! :purge-file-media-objects)))
+    (t/is (= 0 (:processed (th/run-task! :purge-file-media-objects))))
     (t/is (some? (get-row :file-media-object media)))
     (t/is (some? (get-row :file-thumbnail thumb)))
     (t/is (some? (get-row :file-tagged-object-thumbnail object)))
@@ -147,11 +147,11 @@
                                                  (touch cfg ids)
                                                  (when (some #{blocked} ids)
                                                    (throw (ex-info "asset touch failed" {}))))]
-      (t/is (= {:processed 1} (th/run-task! :purge-file-media-objects {:chunk-size 1})))
+      (t/is (= 1 (:processed (th/run-task! :purge-file-media-objects {:chunk-size 1}))))
       (t/is (= {:processed 2} (th/run-task! :file-assets-gc {:chunk-size 1}))))
     (t/is (every? #(apply get-row %) failed))
     (t/is (not-any? #(apply get-row %) later))
     (t/is (nil? (:touched-at (get-blob blocked))))
     (t/is (some? (:touched-at (get-blob free))))
-    (t/is (= {:processed 1} (th/run-task! :purge-file-media-objects {:chunk-size 1})))
+    (t/is (= 1 (:processed (th/run-task! :purge-file-media-objects {:chunk-size 1}))))
     (t/is (= {:processed 2} (th/run-task! :file-assets-gc {:chunk-size 1})))))

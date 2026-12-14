@@ -74,10 +74,9 @@
     :backend-worker
     ;; Enables automatic admission of jobs that index file payload references.
     :file-data-refs-scheduler
-    ;; Media diagnostics, new deletion marks, and purge of those marks.
+    ;; Media diagnostics and new deletion deadlines.
     :file-media-gc
     :file-media-gc-mark
-    :file-media-gc-purge
     ;; Only for development
     :component-thumbnails
     ;; Enables CORS support for the RPC API. Requires an explicit

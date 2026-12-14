@@ -91,7 +91,9 @@
                                     :project-id (:default-project-id profile)})
         params  (assoc (media-upload-params profile file) ::th/type :upload-file-media-object)]
     (binding [cf/flags (conj cf/flags :file-media-gc)]
-      (t/is (th/success? (th/multipart-command! params))))
+      (let [out (th/multipart-command! params)]
+        (t/is (th/success? out))
+        (t/is (not-any? #{:gc-marked :gc-marked-at} (keys (:result out))))))
     (t/is (some? (th/db-get :file-gc-pending {:file-id (:id file) :gc "media"})))
     (t/is (empty? (th/db-query :file-change {:file-id (:id file)})))))
 
@@ -1720,6 +1722,7 @@
 
     (t/is (nil? (:error out)))
     (let [result (:result out)]
+      (t/is (not-any? #{:gc-marked :gc-marked-at} (keys result)))
       (t/is (= (:id file2) (:file-id result)))
       (t/is (= (:name mobj) (:name result)))
       (t/is (= (:media-id mobj) (:media-id result)))

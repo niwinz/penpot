@@ -10,6 +10,7 @@
    [app.common.time :as ct]
    [app.config :as cf]
    [app.db :as db]
+   [app.features.file-lifecycle :as lifecycle]
    [app.features.file-media-gc :as media]
    [app.jobs :as jobs]
    [app.storage :as sto]
@@ -18,21 +19,59 @@
 (def ^:private mark-limit 100)
 
 (def ^:private sql:pending-check
-  "SELECT xmin::text AS row_xid, ctid::text AS row_tid
+  "SELECT xmin::text AS row_xid, ctid::text AS row_tid,
+          media_after_id, media_main_xid, media_main_tid, media_age_cutoff,
+          media_clean_delay, media_young_deadline
      FROM file_gc_pending
     WHERE file_id = ? AND gc = 'media' AND next_attempt_at <= now()")
+
+(def ^:private sql:lock-pending-check
+  (str sql:pending-check " FOR UPDATE NOWAIT"))
+
+(def ^:private empty-progress
+  {:media-after-id nil
+   :media-main-xid nil
+   :media-main-tid nil
+   :media-age-cutoff nil
+   :media-clean-delay nil
+   :media-young-deadline nil})
 
 (defn- result
   [status]
   {:status status :candidates 0 :marked 0})
 
-(defn- get-next-media-deadline
-  [cfg file-id cutoff delay]
-  (when-let [created-at (:created-at (db/exec-one! cfg ["SELECT min(created_at) AS created_at
-                                                         FROM file_media_object
-                                                        WHERE file_id = ? AND deleted_at IS NULL AND created_at > ?"
-                                                        file-id cutoff]))]
-    (ct/plus created-at delay)))
+(defn- get-progress
+  [check {:keys [row-xid row-tid]} now delay]
+  (let [version {:media-main-xid row-xid
+                 :media-main-tid row-tid
+                 :media-clean-delay (str delay)}]
+    (if (and (:media-after-id check)
+             (= version (select-keys check (keys version))))
+      (select-keys check (keys empty-progress))
+      (assoc (merge empty-progress version)
+             :media-age-cutoff (ct/truncate (ct/minus now delay) :micros)))))
+
+(defn- get-page-work
+  [page media-ids cutoff delay young-deadline]
+  (reduce (fn [work {:keys [id created-at deleted-at]}]
+            (cond
+              deleted-at
+              work
+
+              (ct/is-after? created-at cutoff)
+              (let [deadline (ct/plus created-at delay)
+                    earliest (:young-deadline work)]
+                (if (or (nil? earliest) (ct/is-before? deadline earliest))
+                  (assoc work :young-deadline deadline)
+                  work))
+
+              (contains? media-ids id)
+              work
+
+              :else
+              (update work :eligible conj id)))
+          {:eligible [] :young-deadline young-deadline}
+          page))
 
 (defn- protect-attempt
   [cfg]
@@ -43,46 +82,63 @@
   [{:keys [::db/conn] :as cfg} file-id cutoff candidates]
   (if (seq candidates)
     (db/get-update-count
-     (db/exec-one! cfg ["UPDATE file_media_object SET deleted_at = now(), gc_marked = true
+     (db/exec-one! cfg ["UPDATE file_media_object SET deleted_at = now()
                          WHERE file_id = ? AND id = ANY(?::uuid[])
                            AND deleted_at IS NULL AND created_at <= ?"
                         file-id (db/create-array conn "uuid" candidates) cutoff]))
     0))
 
+(defn- check-page
+  [cfg {:keys [file-id media-ids] :as source} check now delay marking]
+  (let [{:keys [media-after-id media-age-cutoff media-young-deadline] :as progress}
+        (get-progress check source now delay)
+        page     (media/get-media-page cfg file-id media-after-id mark-limit)
+        {:keys [eligible young-deadline]}
+        (get-page-work page media-ids media-age-cutoff delay media-young-deadline)
+        {:keys [complete used]} (media/get-historical-uses cfg eligible)]
+    (if-not complete
+      (result "incomplete-history")
+      (let [candidates (into [] (remove used) eligible)]
+        (if-not marking
+          {:status "diagnostic" :candidates (count candidates) :marked 0}
+          (let [where {:file-id file-id :gc "media"}
+                more  (= (count page) mark-limit)]
+            (protect-attempt cfg)
+            (let [marked (mark cfg file-id media-age-cutoff candidates)]
+              (cond
+                more
+                (db/update! cfg :file-gc-pending
+                            (assoc progress
+                                   :media-after-id (:id (peek page))
+                                   :media-young-deadline young-deadline)
+                            where)
+
+                young-deadline
+                (db/update! cfg :file-gc-pending (assoc empty-progress :next-attempt-at young-deadline) where)
+
+                :else
+                (db/delete! cfg :file-gc-pending where))
+              {:status (if more "more" "checked") :candidates (count candidates) :marked marked})))))))
+
 (defn- check-locked-file
   [cfg {:keys [file-id] :as source} check {:keys [modified-at]}]
-  (let [where    {:file-id file-id :gc "media"}
-        marking (contains? cf/flags :file-media-gc-mark)
+  (let [marking  (contains? cf/flags :file-media-gc-mark)
         delay    (cf/get-file-clean-delay)
         now      (ct/now)
-        cutoff   (ct/minus now delay)
         deadline (ct/plus modified-at delay)]
     (cond
-      (not= check (db/exec-one! cfg [sql:pending-check file-id]))
+      (not= check (lifecycle/lock-rows db/exec-one! cfg [sql:lock-pending-check file-id]))
       (result "superseded")
 
       (ct/is-after? deadline now)
-      (do (protect-attempt cfg)
-          (db/update! cfg :file-gc-pending {:next-attempt-at deadline} where)
-          (result "recent-edit"))
-
-      (not (:complete (media/get-historical-uses cfg [])))
-      (result "incomplete-history")
+      (do
+        (when marking
+          (protect-attempt cfg)
+          (db/update! cfg :file-gc-pending {:next-attempt-at deadline} {:file-id file-id :gc "media"}))
+        (result "recent-edit"))
 
       :else
-      (let [candidates (media/get-mark-candidates cfg source cutoff (inc mark-limit))
-            page       (take mark-limit candidates)
-            more       (> (count candidates) mark-limit)]
-        (if-not marking
-          {:status "diagnostic" :candidates (count candidates) :marked 0}
-          (do
-            (protect-attempt cfg)
-            (let [marked (mark cfg file-id cutoff page)]
-              (when-not more
-                (if-let [deadline (get-next-media-deadline cfg file-id cutoff delay)]
-                  (db/update! cfg :file-gc-pending {:next-attempt-at deadline} where)
-                  (db/delete! cfg :file-gc-pending where)))
-              {:status (if more "more" "checked") :candidates (count candidates) :marked marked})))))))
+      (check-page cfg source check now delay marking))))
 
 (defn- execute
   [cfg file-id]

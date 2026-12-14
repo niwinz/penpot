@@ -8,6 +8,7 @@
   (:require
    [app.common.exceptions :as ex]
    [app.common.files.helpers :as cfh]
+   [app.common.types.text :as ctt]
    [app.common.uuid :as uuid]))
 
 (defn- parse-media-id
@@ -31,6 +32,27 @@
        (into xform (cfh/collect-shape-media-refs attrs))
        (into (comp (mapcat :fills) (keep (comp :id :fill-image)) xform)
              (:position-data attrs)))))
+
+(defn- get-legacy-fills
+  [{:keys [fills]}]
+  ;; Match the single wrapper in 0013-clear-invalid-strokes-and-fills.
+  (when (and (sequential? fills) (= 1 (bounded-count 2 fills)))
+    (let [inner (:fills (first fills))]
+      (when (sequential? inner)
+        inner))))
+
+(def ^:private xform:legacy-media-ids
+  (comp (mapcat get-legacy-fills)
+        (keep (comp :id :fill-image))
+        (map media-id)))
+
+(defn- add-snapshot-shape-refs
+  [ids shape]
+  (let [text-nodes (when (cfh/text-shape? shape)
+                     (ctt/node-seq ctt/is-content-node? (:content shape)))]
+    (into (add-shape-refs ids shape)
+          xform:legacy-media-ids
+          (cons shape (concat (:position-data shape) text-nodes)))))
 
 (defn- get-operation-items
   [value]
@@ -59,8 +81,8 @@
     (add-shape-refs ids attrs (keep parse-media-id))))
 
 (defn- add-object-refs
-  [ids objects]
-  (reduce add-shape-refs ids (vals objects)))
+  [add-refs ids objects]
+  (reduce add-refs ids (vals objects)))
 
 (defn- add-color-ref
   [ids color]
@@ -75,7 +97,7 @@
           :when (not (contains? #{:pages-index :components :media :colors} attr))]
     (resolve-value value))
   (let [add-container-refs (fn [ids container]
-                             (add-object-refs ids (:objects container)))
+                             (add-object-refs add-snapshot-shape-refs ids (:objects container)))
         add-page-refs      (fn [ids page]
                              (add-container-refs ids (resolve-value page)))
         ids                (into #{} (map media-id) (keys (resolve-value media)))
@@ -134,13 +156,13 @@
     :add-page
     (cond
       (nil? page) ids
-      (map? page) (add-object-refs ids (:objects page))
+      (map? page) (add-object-refs add-shape-refs ids (:objects page))
       :else (invalid-revision-change type))
 
     :mod-component
     (cond
       (nil? objects) ids
-      (map? objects) (add-object-refs ids objects)
+      (map? objects) (add-object-refs add-shape-refs ids objects)
       :else (invalid-revision-change type))
 
     (:add-media :mod-media)
