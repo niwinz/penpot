@@ -106,6 +106,43 @@
       (t/is (empty? (get-jobs)))
       (t/is (= {:scheduled 1 :skipped 0} (run-scheduler))))))
 
+(defn- recover-unsettled-attempt
+  [job-id]
+  (th/expire-job-attempt job-id)
+  (jobs/reconcile-expired th/*system* (cf/get :tenant))
+  (t/is (= "retry" (:status (jobs/get-job th/*system* job-id))))
+  ;; Make the attempt claimable without waiting for the recovery backoff.
+  (th/db-update! :job {:scheduled-at (ct/in-past "1m")} {:id job-id}))
+
+(t/deftest replay-after-a-business-commit-does-not-duplicate-admission-or-movement
+  (let [file-id      (create-file)
+        data-id      (insert-snapshot file-id 1)
+        scheduler-id (jobs/submit th/*system* {::jobs/name scheduler
+                                               ::jobs/params {}
+                                               ::jobs/replay-safe true})]
+    (binding [cf/flags (conj cf/flags :tiered-file-data-storage)]
+      (t/is (some? (th/claim-job th/*system* scheduler-id)))
+      (t/is (= {:scheduled 1 :skipped 0}
+               (th/run-claimed-handler th/*system* scheduler-id {})))
+      (recover-unsettled-attempt scheduler-id)
+      (let [outcome (th/execute-job th/*system* {:id scheduler-id})
+            [move :as moves] (get-jobs)]
+        (t/is (= "completed" (:status outcome)))
+        (t/is (= {:scheduled 0 :skipped 1} (:result outcome)))
+        (t/is (= 1 (count moves)))
+        (t/is (some? (th/claim-job th/*system* (:id move))))
+        (t/is (= 1 (:offloaded (th/run-claimed-handler th/*system* (:id move)
+                                                       (db/decode-json-pgobject (:params move))))))
+        (let [where     {:file-id file-id :id data-id}
+              object-id (:storage-object-id (th/db-get :file-data where))]
+          (t/is (uuid? object-id))
+          (recover-unsettled-attempt (:id move))
+          (with-redefs [fdata/upload-file-data (fn [& _] (throw (AssertionError. "Unexpected repeat upload")))]
+            (let [outcome (th/execute-job th/*system* move)]
+              (t/is (= "completed" (:status outcome)))
+              (t/is (= {:offloaded 0 :bytes 0} (:result outcome)))))
+          (t/is (= object-id (:storage-object-id (th/db-get :file-data where)))))))))
+
 (t/deftest a-failed-payload-does-not-block-other-payloads-in-the-same-file
   (let [file-id (create-file)
         broken  (insert-snapshot file-id 1)
