@@ -11,8 +11,10 @@
    [app.config :as cf]
    [app.db :as db]
    [app.jobs :as jobs]
+   [app.loggers.audit :as audit]
    [app.rpc :as-alias rpc]
    [backend-tests.helpers :as th]
+   [backend-tests.job-attempt-fixture :as attempt]
    [clojure.test :as t]
    [mockery.core :refer [with-mocks]]))
 
@@ -97,6 +99,61 @@
 (defn- get-deadline
   [table where]
   (:deleted-at (th/db-get table where {::db/remove-deleted false})))
+
+(def ^:private real-audit-submit audit/submit)
+
+(defn- create-profile-cascade
+  []
+  (let [profile (th/create-profile* 1 {:is-active true})
+        team-id (:default-team-id profile)
+        project (:default-project-id profile)
+        file-id (:id (th/create-file* 1 {:profile-id (:id profile) :project-id project}))]
+    {:profile-id (:id profile) :team-id team-id :project-id project :file-id file-id}))
+
+(defn- get-cascade-deadlines
+  [{:keys [profile-id team-id project-id file-id]}]
+  [(get-deadline :profile {:id profile-id})
+   (get-deadline :team {:id team-id})
+   (get-deadline :project {:id project-id})
+   (get-deadline :file {:id file-id})])
+
+(t/deftest revoked-profile-deletion-rolls-back-cascade-and-audit
+  (let [cascade    (create-profile-cascade)
+        deleted-at (ct/inst "2025-10-31T00:00:00Z")
+        params     {:object :profile :id (:profile-id cascade) :deleted-at deleted-at}
+        job-id     (attempt/submit-and-claim :delete-object :default params)
+        audit-rows {:name "delete-object-with-cascade" :source "backend"}]
+    (th/with-audit-config (conj cf/flags :nexus)
+      (let [cause (attempt/run-with-revocation
+                   job-id
+                   (fn [pause]
+                     (with-redefs [audit/submit (fn [cfg event]
+                                                  ;; The profile heartbeat and the cascade
+                                                  ;; have run; the audit row is still uncommitted.
+                                                  (real-audit-submit cfg event)
+                                                  (pause))]
+                       (th/run-claimed-handler th/*system* job-id params))))]
+        (t/is (= :job-interrupted (:code (ex-data cause))))
+        (t/is (= [nil nil nil nil] (get-cascade-deadlines cascade)))
+        (t/is (empty? (th/db-query :audit-log audit-rows)))
+        (t/is (= "cancelled" (:status (jobs/get-job th/*system* job-id))))))))
+
+(t/deftest active-profile-deletion-commits-cascade-and-audit
+  (let [cascade    (create-profile-cascade)
+        deleted-at (ct/inst "2025-10-31T00:00:00Z")
+        params     {:object :profile :id (:profile-id cascade) :deleted-at deleted-at}
+        job-id     (attempt/submit-and-claim :delete-object :default params)]
+    (th/with-audit-config (conj cf/flags :nexus)
+      [audit/submit real-audit-submit]
+      (th/run-claimed-handler th/*system* job-id params)
+      (t/is (= (repeat 4 deleted-at) (get-cascade-deadlines cascade)))
+      (let [events (th/db-query :audit-log {:name "delete-object-with-cascade" :source "backend"})
+            props  (some-> events first :props db/decode-transit-pgobject)]
+        (t/is (= 1 (count events)))
+        (t/is (= (:profile-id cascade) (:id props)))
+        (t/is (= [(:team-id cascade)] (get-in props [:objects :team-ids])))
+        (t/is (= [(:project-id cascade)] (get-in props [:objects :project-ids])))
+        (t/is (= [(:file-id cascade)] (get-in props [:objects :file-ids])))))))
 
 (t/deftest queued-file-deletion-matches-a-legacy-timestamp
   (let [profile   (th/create-profile* 1 {:is-active true})

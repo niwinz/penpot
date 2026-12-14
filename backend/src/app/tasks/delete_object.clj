@@ -298,6 +298,13 @@
    (fn [context params]
      ;; A queued file or project job must match the current mark. Direct
      ;; SREPL calls and real ancestor cascades can start from live rows.
-     (db/tx-run! cfg execute-delete-object (assoc params ::queued (some? context))))
+     (db/tx-run! cfg
+                 (fn [cfg]
+                   (let [result (execute-delete-object cfg (assoc params ::queued (some? context)))]
+                     ;; The profile cascade can heartbeat on a separate connection.
+                     ;; Only take the attempt lock after the last heartbeat.
+                     (when jobs/*job-id*
+                       (jobs/protect-attempt cfg jobs/*job-id*))
+                     result))))
    ::jobs/decoder   (sm/decoder schema:delete-object-params sm/json-transformer)
    ::jobs/validator (sm/validator schema:delete-object-params)})

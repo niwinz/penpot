@@ -4,9 +4,10 @@
 
 ## Worker topology and draining
 
-- PostgreSQL is authoritative for job state and claims. The dispatcher and runners must use the same tenant and Redis/Valkey destination to share a queue; sharing PostgreSQL alone is insufficient. Pub/Sub is separate from the queue: notifications go to the executing backend's configured bus and tenant. Keep heavy job queues separate from queues serving unrelated work.
+- PostgreSQL is authoritative for durable queues, state and claims. Runners must use the same database and tenant to share a queue. Pub/Sub and the Valkey request/reply API are separate; notifications go to the executing backend's configured bus and tenant. Keep heavy job queues separate from queues serving unrelated work.
 - `scheduled_task` locking serializes competing cron ticks while the transaction is open; `skip-if-active` rejects duplicate live jobs. Neither promises one execution across all time: a later tick can submit after the prior job becomes terminal, and work can outlive an aborted row. Enforce idempotency or ownership on the data the handler touches. For dedupe, recovery and metric semantics see `mem:backend/jobs`.
-- Use `app.srepl.main/set-offline` to drain one instance. `/readyz` stops routing traffic to it without querying PostgreSQL; in-flight requests can finish. Restart brings it online. Draining ingress does not migrate job execution: unclaimed hand-offs and expired running leases are handled by the job abort sweeps. Read-only backends do not start workers.
+- Use `app.srepl.main/set-offline` to drain ingress for one instance. `/readyz` stops routing traffic to it without querying PostgreSQL; in-flight requests can finish. Restart brings it online. Draining ingress does not stop worker processes. Read-only backends do not start runners, cron or reconciliation.
+- During a rolling upgrade, the previous binary continues to use Valkey for its jobs. The new binary claims only rows marked `postgres` and does not transfer pending legacy work. Some tasks may be lost during the switch. No drain or migration of legacy jobs is required. `operations/2.21.0-unified.md` has optional cleanup for proven abandoned upload sessions after old workers are gone; this is not a cutover step. The previous binary does not resume the new durable work; Valkey remains in unrelated runtime paths.
 - Redis timeouts alone do not prove Redis is stalled; a paused or starved JVM can fail to read replies. Check client/process health as well as the service before assigning cause.
 
 ## Production SQL and migrations

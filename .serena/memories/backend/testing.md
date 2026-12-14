@@ -28,7 +28,7 @@
 
 ## Test system and helpers
 
-- `backend-tests.helpers` builds the system from `main/system-config` and `main/worker-config`, excluding HTTP, srepl, cron, dispatcher, audit consumer loops and every worker runner. Live runners or consumers race tests that drive jobs or audit passes manually. Keep runner removal by key shape, not a fixed profile list.
+- `backend-tests.helpers` builds the system from `main/system-config` and `main/worker-config`, excluding HTTP, srepl, cron, the job reconciler, audit consumer loops and every worker runner. Live components race tests that drive jobs or audit passes manually. Keep runner removal by key shape, not a fixed profile list. To test durable delivery, start the runner with private services and use actual claims; a lost claim confirmation occurs after commit but before the runner receives the row, not during a Valkey pop.
 - Those configs are `def`s evaluated at namespace load against the real environment; runtime `cf/get` inside tests can see the test-prefixed config instead. A tenant mismatch can silently send a component and test to different Redis keys.
 - `th/run-task!` runs a job by name, not an audit consumer. For consumers call `(consumers/run-pass cfg consumer)` with pool, metrics and transport dependencies; nil means success, while `::consumers/busy` and `::consumers/disabled` mean no work started.
 - `app.loggers.audit/submit` propagates failures. DB-free tests that reach audit emission need a stub or a cfg with `::db/pool`; the shared fixture stubs it.

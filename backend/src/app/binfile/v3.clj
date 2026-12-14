@@ -37,6 +37,7 @@
    [app.config :as cf]
    [app.db :as db]
    [app.db.sql :as-alias sql]
+   [app.jobs :as jobs]
    [app.storage :as sto]
    [app.storage.impl :as sto.impl]
    [app.util.events :as events]
@@ -280,23 +281,27 @@
         embed?  (= export-type :merge-libraries)]
     (db/tx-run! cfg (fn [cfg]
                       (bfc/set-transaction-idle-timeout cfg)
-                      (cond-> (bfc/get-file cfg file-id
-                                            {:realize? true
-                                             :include-deleted? true
-                                             :lock-for-update? true})
-                        detach?
-                        (-> (ctf/detach-external-references file-id)
-                            (dissoc :libraries))
+                      (let [file (cond-> (bfc/get-file cfg file-id
+                                                       {:realize? true
+                                                        :include-deleted? true
+                                                        :lock-for-update? true})
+                                   detach?
+                                   (-> (ctf/detach-external-references file-id)
+                                       (dissoc :libraries))
 
-                        embed?
-                        (update :data #(bfc/embed-assets cfg % file-id))
+                                   embed?
+                                   (update :data #(bfc/embed-assets cfg % file-id))
 
-                        (not (or detach? embed?))
-                        (update :data #(bfc/absorb-unlinked-tokens-source
-                                        cfg % (bfc/get-libraries cfg [file-id])))
+                                   (not (or detach? embed?))
+                                   (update :data #(bfc/absorb-unlinked-tokens-source
+                                                   cfg % (bfc/get-libraries cfg [file-id])))
 
-                        :always
-                        (bfc/clean-file-features))))))
+                                   :always
+                                   (bfc/clean-file-features))]
+                        ;; A file read may persist migrations in this transaction.
+                        (when jobs/*job-id*
+                          (jobs/protect-attempt cfg jobs/*job-id*))
+                        file)))))
 
 (defn- export-storage-objects
   [{:keys [::output] :as cfg}]
