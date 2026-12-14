@@ -124,6 +124,16 @@
               {:id project-id}
               {::db/return-keys false}))
 
+(defn- import-package
+  [cfg version]
+  (case (int version)
+    1 (bf.v1/import-files! cfg)
+    3 (bf.v3/import-files! cfg)
+    (ex/raise :type :validation
+              :code :unsupported-version
+              :hint "unsupported binfile version"
+              :version version)))
+
 (defn- import-files
   "Run the core inside a transaction, so a cancellation detected between
   units rolls the whole import back, and check the result against its
@@ -131,43 +141,38 @@
   accept rolls the import back instead of leaving half of a file
   imported."
   [cfg context params input]
-  (let [profile-id (:profile-id context)
+  (let [job-id     (:id context)
+        profile-id (:profile-id context)
         project-id (:project-id params)]
-    (db/tx-run! cfg (fn [tx-cfg]
-                      (let [project (projects/get-project-for-update tx-cfg project-id)
-                            _       (bfj/check-active tx-cfg context)
-                            _       (projects/check-edition-permissions! tx-cfg profile-id project-id)
-                            team    (teams/get-team tx-cfg :profile-id profile-id
-                                                    :project-id project-id)]
-                        (when (and (:team-id params)
-                                   (not= (:team-id params) (:team-id project)))
-                          (ex/raise :type :validation
-                                    :code :import-team-changed
-                                    :hint "the destination project changed teams"))
-                        ;; the core joins this transaction: it is the one
-                        ;; that decides whether the whole import is kept or
-                        ;; rolled back
-                        (-> (bfc/import-cfg tx-cfg {:profile-id profile-id
-                                                    :project-id project-id
-                                                    :team       team
-                                                    :name       (:name params)
-                                                    :input      input})
-                            (bfj/check-active context)
-                            (bfj/run context
-                                     (fn [cfg]
-                                       (let [result (case (int (:version params))
-                                                      1 (bf.v1/import-files! cfg)
-                                                      3 (bf.v3/import-files! cfg)
-                                                      (ex/raise :type :validation
-                                                                :code :unsupported-version
-                                                                :hint "unsupported binfile version"
-                                                                :version (:version params)))]
-                                         (touch-project cfg project-id)
-                                         result)))
-                            (assoc :name (:name params))
-                            (assoc :version (:version params))
-                            (check-result)
-                            (as-> result {:team team :result result})))))))
+    (db/tx-run!
+     cfg
+     (fn [tx-cfg]
+       (let [project (projects/get-project-for-update tx-cfg project-id)
+             _       (when job-id (bfj/check-active tx-cfg context))
+             _       (projects/check-edition-permissions! tx-cfg profile-id project-id)
+             team    (teams/get-team tx-cfg :profile-id profile-id :project-id project-id)]
+         (when (and (:team-id params) (not= (:team-id params) (:team-id project)))
+           (ex/raise :type :validation
+                     :code :import-team-changed
+                     :hint "the destination project changed teams"))
+         (let [import-cfg (bfc/import-cfg tx-cfg {:profile-id profile-id
+                                                  :project-id project-id
+                                                  :team       team
+                                                  :name       (:name params)
+                                                  :input      input})
+               run        #(import-package % (:version params))
+               result     (if job-id
+                            (bfj/run (bfj/check-active import-cfg context) context run)
+                            (run import-cfg))
+               result     (-> result
+                              (assoc :name (:name params) :version (:version params))
+                              (check-result))]
+           ;; Progress writes use another connection. Lock the job only once
+           ;; the core is done reporting them.
+           (when job-id
+             (jobs/protect-attempt tx-cfg job-id))
+           (touch-project tx-cfg project-id)
+           {:team team :result result}))))))
 
 (defn- submit-import-event
   "Submit the `import-binfile` audit event with the outcome of the job.
@@ -210,28 +215,38 @@
   (sm/validator [::sm/text {:max 250}]))
 
 (defn- persist-preparation
-  "Persist discovered audit fields only while the job is active. The
-  conditional update serializes with the terminal transition and hook."
+  "Persist discovered audit fields only for the current attempt."
   [cfg context metadata]
-  (let [updated (db/exec-one! (::db/pool cfg)
-                              ["UPDATE job SET params = params || ?::jsonb
-                                 WHERE id = ? AND status IN ('new', 'scheduled', 'running', 'retry')
-                                 RETURNING id"
-                               (db/json metadata) (:id context)])]
-    (when-not updated
-      (bfj/check-active (db/own-transaction cfg) context))))
+  (when-let [job-id (:id context)]
+    (db/tx-run! (db/own-transaction cfg)
+                (fn [tx-cfg]
+                  (jobs/protect-attempt tx-cfg job-id)
+                  (db/exec-one! tx-cfg
+                                ["UPDATE job SET params = params || ?::jsonb WHERE id = ?"
+                                 (db/json metadata) job-id])))
+    nil))
 
 (defn- prepare-upload
   [cfg context params]
-  (let [check (fn []
-                (bfj/check-active (db/own-transaction cfg) context)
-                (jobs/heartbeat cfg :job-id (:id context)))
+  (let [job-id (:id context)
+        check (fn []
+                (when job-id
+                  (bfj/check-active (db/own-transaction cfg) context)
+                  (jobs/heartbeat cfg :job-id job-id)))
         path  (volatile! nil)]
     (try
       (check)
-      (let [input    (:path (db/tx-run! cfg media/assemble-chunks
-                                        (:profile-id context) (:upload-id params)
-                                        check #(vreset! path %)))
+      (let [input    (:path (db/tx-run! cfg
+                                        (fn [tx-cfg]
+                                          (media/assemble-chunks
+                                           tx-cfg (:profile-id context) (:upload-id params)
+                                           check
+                                           (fn [assembled]
+                                             (vreset! path assembled)
+                                             ;; Assembly has finished its heartbeats and
+                                             ;; has not consumed the upload yet.
+                                             (when job-id
+                                               (jobs/protect-attempt tx-cfg job-id)))))))
             _        (check)
             version  (try
                        (or (:version params)
@@ -290,9 +305,9 @@
   A completed import submits a `create-file` event per file it created.
   The terminal hook submits the import outcome.
 
-  A legacy resource is released after the run. An upload session is
-  consumed in a separate transaction before parsing; its chunks remain
-  eligible for the normal upload GC. Both paths delete the local copy."
+  A current attempt releases its legacy resource after the run. An upload
+  session is consumed in a separate transaction before parsing; its chunks
+  remain eligible for the normal upload GC. Both paths delete the local copy."
   [cfg context params]
   (let [[input params] (if (:upload-id params)
                          (prepare-upload cfg context params)

@@ -50,11 +50,9 @@
       (v3/import-files!)))
 
 (defn- job-cfg
-  "The system cfg as the runner hands it to a handler. The job id is NOT
-  bound here: the adapter takes it from the context, because the progress
-  bridge runs on a thread of its own."
-  []
-  th/*system*)
+  "Give direct adapter calls the token of the running attempt."
+  [job-id]
+  (th/get-attempt-cfg th/*system* job-id))
 
 (defn- job-context
   [job-id]
@@ -150,7 +148,7 @@
         job-id  (th/create-job* :export-binfile {:profile-id (:id profile)})
         output  (tmp/tempfile* :suffix ".penpot")]
 
-    (run-export! (job-cfg) (job-context job-id)
+    (run-export! (job-cfg job-id) (job-context job-id)
                  #{file-id} :detach-libraries output)
 
     (t/testing "the artifact is a penpot file with its manifest"
@@ -180,7 +178,7 @@
         job-id   (th/create-job* :import-binfile {:profile-id (:id profile)
                                                   :resource-id (:resource-id staged)})
         context  (job-context job-id)
-        result   (run-import! (job-cfg) context
+        result   (run-import! (job-cfg job-id) context
                               {:profile-id (:id profile)
                                :project-id (:default-project-id profile)
                                :team       team
@@ -205,7 +203,7 @@
     (with-redefs [jobs/heartbeat (fn [_cfg & {:as options}]
                                    (swap! reports conj (:progress options))
                                    1)]
-      (run-export! (job-cfg) (job-context job-id)
+      (run-export! (job-cfg job-id) (job-context job-id)
                    #{file-id} :detach-libraries
                    (tmp/tempfile* :suffix ".penpot")))
 
@@ -236,7 +234,7 @@
 
     ;; the taps themselves, before the adapter turns them into events
     (with-redefs [events/tap (fn [_type data] (swap! taps conj data))]
-      (run-export! (job-cfg) (job-context job-id)
+      (run-export! (job-cfg job-id) (job-context job-id)
                    #{file-id} :detach-libraries
                    (tmp/tempfile* :suffix ".penpot")))
 
@@ -297,7 +295,7 @@
     (with-redefs [jobs/heartbeat (fn [_cfg & {:as options}]
                                    (swap! reports conj (:progress options))
                                    1)]
-      (run-import! (job-cfg) context
+      (run-import! (job-cfg job-id) context
                    {:profile-id (:id profile)
                     :project-id (:default-project-id profile)
                     :team       team
@@ -327,14 +325,15 @@
   (let [profile (th/create-profile* 1)
         file-id (first (:file-ids (import-fixture! profile)))
         job-id  (th/create-job* :export-binfile {:profile-id (:id profile)})
+        cfg     (job-cfg job-id)
         context (job-context job-id)]
 
     (t/testing "a running job is active, and answers with the cfg to thread it"
-      (t/is (identical? th/*system* (bfj/check-active th/*system* context))))
+      (t/is (identical? cfg (bfj/check-active cfg context))))
 
     (t/testing "a cancelled job is not"
       (th/db-update! :job {:status "cancelled"} {:id job-id})
-      (let [cause (try (bfj/check-active th/*system* context) nil
+      (let [cause (try (bfj/check-active cfg context) nil
                        (catch Throwable raised raised))]
         (t/is (= :interrupt (th/ex-type cause)))
         (t/is (= "cancelled" (:status (ex-data cause))))))
@@ -342,7 +341,7 @@
     (t/testing "so the export stops at its next progress point"
       (let [output (tmp/tempfile* :suffix ".penpot")
             cause  (try
-                     (run-export! (job-cfg) context
+                     (run-export! cfg context
                                   #{file-id} :detach-libraries output)
                      nil
                      (catch Throwable raised raised))]
@@ -351,13 +350,13 @@
 
     (t/testing "a job that already completed is not active either"
       (th/db-update! :job {:status "completed"} {:id job-id})
-      (let [cause (try (bfj/check-active th/*system* context) nil
+      (let [cause (try (bfj/check-active cfg context) nil
                        (catch Throwable raised raised))]
         (t/is (= :interrupt (th/ex-type cause)))))
 
     (t/testing "and neither is a job row that is gone"
       (th/db-force-delete :job {:id job-id})
-      (let [cause (try (bfj/check-active th/*system* context) nil
+      (let [cause (try (bfj/check-active cfg context) nil
                        (catch Throwable raised raised))]
         (t/is (= :interrupt (th/ex-type cause)))
         (t/is (= "gone" (:status (ex-data cause))))))))
@@ -416,11 +415,8 @@
   (let [profile (th/create-profile* 1)
         file-id (first (:file-ids (import-fixture! profile)))
         job-id  (th/create-job* :export-binfile {:profile-id (:id profile)})
-        result  (jobs/invoke (-> th/*system*
-                                 (assoc ::jobs/name :export-binfile)
-                                 (assoc ::jobs/params {:file-ids    #{file-id}
-                                                       :export-type :detach-libraries})
-                                 (assoc ::jobs/context (job-context job-id))))]
+        result  (th/run-claimed-handler th/*system* job-id
+                                        {:file-ids #{file-id} :export-type :detach-libraries})]
 
     (t/testing "the handler answers with the completion envelope of the job"
       (t/is (uuid? (:resource-id result)))
@@ -437,12 +433,10 @@
                                    :mtype    "application/zip"})
         job-id   (th/create-job* :import-binfile {:profile-id (:id profile)
                                                   :resource-id (:resource-id staged)})
-        result   (jobs/invoke (-> th/*system*
-                                  (assoc ::jobs/name :import-binfile)
-                                  (assoc ::jobs/params {:project-id (:default-project-id profile)
-                                                        :name       "imported"
-                                                        :version    3})
-                                  (assoc ::jobs/context (job-context job-id))))]
+        result   (th/run-claimed-handler th/*system* job-id
+                                         {:project-id (:default-project-id profile)
+                                          :name       "imported"
+                                          :version    3})]
 
     (t/testing "the package of the job was imported"
       (t/is (pos? (count (:file-ids result)))))
@@ -465,15 +459,13 @@
                                   :mtype    "application/zip"})
         job-id  (th/create-job* :import-binfile {:profile-id (:id profile)
                                                  :resource-id (:resource-id staged)})
-        result  (jobs/invoke (-> th/*system*
-                                 (assoc ::jobs/name :import-binfile)
-                                 (assoc ::jobs/params {:project-id (:default-project-id profile)
-                                                       :name       "imported"
-                                                       :version    3})
-                                 (assoc ::jobs/context (job-context job-id))))]
+        result  (th/run-claimed-handler th/*system* job-id
+                                        {:project-id (:default-project-id profile)
+                                         :name       "imported"
+                                         :version    3})]
 
     (t/testing "the result of the job is stored as the substrate does"
-      (t/is (= 1 (jobs/complete th/*system* :job-id job-id :result result))))
+      (t/is (= 1 (jobs/complete (job-cfg job-id) :job-id job-id :result result))))
 
     (let [stored             (:result (jobs/get-job th/*system* job-id))
           [file-id file-res] (first (:resolution stored))]
@@ -502,14 +494,12 @@
                                   :mtype    "application/zip"})
         job-id  (th/create-job* :import-binfile {:profile-id (:id profile)
                                                  :resource-id (:resource-id staged)})
-        result  (jobs/invoke (-> th/*system*
-                                 (assoc ::jobs/name :import-binfile)
-                                 (assoc ::jobs/params {:project-id (:default-project-id profile)
-                                                       :name       "imported"
-                                                       :version    3})
-                                 (assoc ::jobs/context (job-context job-id))))]
+        result  (th/run-claimed-handler th/*system* job-id
+                                        {:project-id (:default-project-id profile)
+                                         :name       "imported"
+                                         :version    3})]
 
-    (t/is (= 1 (jobs/complete th/*system* :job-id job-id :result result)))
+    (t/is (= 1 (jobs/complete (job-cfg job-id) :job-id job-id :result result)))
 
     (let [stored (:result (jobs/get-job th/*system* job-id))]
 
@@ -528,7 +518,7 @@
         file-id (uuid/next)
         job-id  (th/create-job* :import-binfile {:profile-id (:id profile)})]
 
-    (t/is (= 1 (jobs/complete th/*system* :job-id job-id
+    (t/is (= 1 (jobs/complete (job-cfg job-id) :job-id job-id
                               :result {:file-ids [file-id]
                                        :name     "imported-v1"
                                        :version  1})))
@@ -550,7 +540,7 @@
         job-id  (th/create-job* :import-binfile {:profile-id (:id profile)})
         key     (keyword (str file-id))]
 
-    (t/is (= 1 (jobs/complete th/*system* :job-id job-id
+    (t/is (= 1 (jobs/complete (job-cfg job-id) :job-id job-id
                               :result {:file-ids   [file-id]
                                        :resolution {file-id {:id      file-id
                                                              :name    "card.penpot"

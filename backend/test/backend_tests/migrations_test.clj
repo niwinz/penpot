@@ -67,10 +67,12 @@
       first))
 
 (t/deftest job-table-exists-with-expected-columns
-  (t/is (= #{; dispatch/lifecycle columns
+  (t/is (= #{; lifecycle and attempt columns
              "id" "name" "tenant" "queue" "label" "priority" "scheduled_at"
              "retry_num" "max_retries" "status" "created_at" "modified_at"
              "started_at" "completed_at" "params"
+             "delivery_mode" "start_before" "replay_safe" "attempt_no"
+             "attempt_token" "lease_until" "result_ttl_ms"
              ; the jobs that resolved their key in the database
              "exclusive" "dedupe"
              ; optional ledger columns

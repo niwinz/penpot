@@ -48,8 +48,11 @@
                               {:deleted-at now}
                               {:id profile-id}
                               {::db/return-keys false})
-                  (jobs/submit cfg
-                               {::jobs/name :delete-object
-                                ::jobs/params {:object :profile
-                                               :deleted-at now
-                                               :id profile-id}})))))
+                  (let [id (jobs/submit cfg
+                                        {::jobs/name :delete-object
+                                         ::jobs/params {:object :profile
+                                                        :deleted-at now
+                                                        :id profile-id}})]
+                    (when jobs/*job-id*
+                      (jobs/protect-attempt cfg jobs/*job-id*))
+                    id)))))

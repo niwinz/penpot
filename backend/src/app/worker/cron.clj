@@ -60,13 +60,14 @@
   entry id as the job label (stable per entry) and returns the created
   job-id, or nil when an active instance (`new`/`scheduled`/`running`/
   `retry` with the same name, queue and label) already exists."
-  [cfg {:keys [job props id]}]
+  [cfg {:keys [job props id replay-safe]}]
   (jobs/submit
    cfg
    {::jobs/name         job
     ::jobs/params       (or props {})  ;; entries don't carry props; default to empty map
     ::jobs/queue        :cron
     ::jobs/label        (name id)
+    ::jobs/replay-safe  (true? replay-safe)
     ::jobs/skip-if-active true}))
 
 (declare ^:private schedule-cron-task)
@@ -157,6 +158,7 @@
        [:cron [:fn cron/cron-expr?]]
        [:job :keyword]
        [:props {:optional true} :map]
+       [:replay-safe {:optional true} :boolean]
        [:id {:optional true} :keyword]]]]]
    ::jobs/defs
    ::db/pool

@@ -192,13 +192,9 @@
 (defn- remove-job-runners
   "Drops every `[<profile> :app.worker/runner]` from the system.
 
-  The tests drive the runner loop by hand (`wdisp/run-batch` plus
-  `run-worker-loop` over a system they build themselves), so a live runner
-  of any queue races them: it takes the job the test just dispatched and
-  completes it behind the test's back. Matching the key by shape, instead
-  of listing the known queues by hand, keeps a new queue from silently
-  bringing that race back (which is what happened to the `binfile` runner
-  this key list was missing)."
+   The tests drive PostgreSQL claims and runner execution by hand. A live
+   runner could claim a test job first. Match keys by shape so adding a queue
+   cannot reintroduce that race."
   [system]
   (apply dissoc system
          (filter #(and (vector? %)
@@ -237,7 +233,7 @@
                            :app.loggers.database/reporter
                            :app.loggers.metrics/reporter
                            :app.worker/cron
-                           :app.worker/dispatcher
+                           :app.worker/reconciler
                            :app.loggers.audit.consumers.nexus/consumer
                            :app.loggers.audit.consumers.admin-console/consumer
                            :app.loggers.audit.consumers.telemetry/consumer)
@@ -356,7 +352,11 @@
     (db/insert! *pool* :job {:id           id
                              :name         (name job-name)
                              :tenant       (cf/get :tenant)
-                             :queue        "binfile"
+                             :queue        "postgres/binfile"
+                             :delivery-mode "postgres"
+                             :attempt-no   1
+                             :attempt-token (uuid/random)
+                             :lease-until  (ct/plus (ct/now) (cf/get-jobs-lease))
                              :params       (db/json {})
                              :priority     100
                              :max-retries  0
@@ -368,6 +368,21 @@
                              :created-at   (ct/now)
                              :modified-at  (ct/now)})
     id))
+
+(defn get-attempt-cfg
+  "Add the execution token of a claimed test job to cfg."
+  [cfg job-id]
+  (assoc cfg ::jobs/attempt-token (:attempt-token (db/get* cfg :job {:id job-id}))))
+
+(defn run-claimed-handler
+  "Invoke the registered handler for an already-claimed fixture without settling it."
+  [cfg job-id params]
+  (let [row        (db/get* cfg :job {:id job-id})
+        definition (jobs/get-job-def (jobs/get-defs cfg) (:name row))]
+    (binding [jobs/*job-id* job-id
+              jobs/*attempt-token* (:attempt-token row)]
+      ((::jobs/handler definition) (jobs/make-context row)
+                                   (jobs/decode-params definition params)))))
 
 (defn mark-file-deleted*
   ([params]
@@ -768,10 +783,9 @@
     order by priority desc, scheduled_at")
 
 (defn run-pending-jobs
-  "Execute the pending (status='new') `job` rows in-process (simulating
-  the dispatcher + runner for the tests). Each row gets its context and its
-  job-id, so heartbeats and progress reach it exactly like in the runner.
-  Does not touch the row status; only the handler side effects matter."
+  "Exercise handler side effects for pending fixtures, including delayed
+   jobs, without claiming or changing their ledger state. Test the actual
+   runner separately when the lifecycle or schedule is part of the contract."
   []
   (db/tx-run! *system*
               (fn [{:keys [::db/conn]}]
@@ -782,8 +796,7 @@
                                      ;; takes the canonical keyword
                                      (assoc ::jobs/name (keyword (:name row)))
                                      (assoc ::jobs/params (:params row))
-                                     (assoc ::jobs/context (jobs/make-context row))
-                                     (assoc ::jobs/job-id (:id row)))))))))
+                                     (assoc ::jobs/context (jobs/make-context row)))))))))
 
 (defn wait-for
   "Poll `pred` until it holds, up to `timeout` ms (5 s by default). Answers

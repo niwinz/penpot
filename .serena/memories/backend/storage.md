@@ -13,7 +13,7 @@
 
 - A dedup hit is scoped by content hash, logical bucket and backend, not by user or file. It does not confer permission. If the shared blob is missing, repair it under the same ID so existing references survive. `tempfile`, `upload-session` and `job-resource` must stay out of deduplication.
 - When adding a bucket, check the metadata schema, direct-asset access and touched-object handling together. Old rows with no bucket fall back to `file-media-object`; the compatibility buckets `file-data-fragment` and `file-change` are not current producers and have no touched-object collector case.
-- `tempfile` and `job-resource` require the owning profile; mismatches return 404. Only legacy `tempfile` can lack an owner. Job retention controls the lifetime of job resources; a touched resource remains protected while any job references it. See `mem:backend/jobs`.
+- `tempfile` and `job-resource` require the owning profile; mismatches return 404 on the asset route. Only legacy `tempfile` can lack an owner. For `job-resource`, `storage-gc-touched` locks the live touched rows and rechecks references in the marking transaction; never rely on its initial selection snapshot. `complete-job` takes the same object lock before associating an external result. The old collector does not guarantee this during mixed-version overlap. `app.jobs.storage/release-resource` verifies a live attempt and the exact association before marking an adopted resource for removal. See `mem:backend/jobs`.
 - Do not expose `file-data` object IDs as file access tokens. Authentication on the direct asset route does not replace file permissions; see `mem:backend/file-data-storage`. The bucket access matrix and redirect behavior live in `app.http.assets`.
 
 ## Metrics

@@ -15,7 +15,6 @@
    [app.msgbus :as mbus]
    [app.worker :as wrk]
    [app.worker.cron :as wcron]
-   [app.worker.dispatcher :as wdisp]
    [app.worker.runner :as wrkr]
    [clojure.test :as t]
    [integrant.core :as ig]))
@@ -35,11 +34,7 @@
         report (#'wrkr/job-report {:params params})]
     (t/is (= "{invalid" (:params report)))))
 
-;; The dispatcher's push and the runner's pop agree on the Redis list
-;; only through this helper, so the test helpers use it too. That
-;; keeps producer and consumer in sync by construction, but it also
-;; means no other test would catch a malformed shape. This test pins
-;; the physical format instead.
+;; The ephemeral request/reply path still uses this key.
 
 (t/deftest queue-key-pins-the-physical-redis-shape
   (t/testing "tenant and queue compose the documented key"
@@ -59,10 +54,9 @@
 ;; redis client, msgbus, job defs), so the registry dependencies must
 ;; be loaded for them to compile, like the full system does.
 (t/deftest worker-component-schemas-resolve-every-ref
-  (t/testing "cron, dispatcher and runner schemas compile"
+  (t/testing "cron and runner schemas compile"
     (t/is (sm/schema? (sm/schema ::mbus/msgbus)))
     (doseq [s [@#'wcron/schema:params
-               @#'wdisp/schema:dispatcher
                @#'wrkr/schema:params]]
       (t/is (sm/schema? (sm/schema s))))))
 

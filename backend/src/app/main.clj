@@ -303,10 +303,10 @@
     ::mdef/labels ["name" "outcome"]
     ::mdef/type :counter}
 
-   :jobs-dispatched
-   {::mdef/name "penpot_jobs_dispatched_total"
-    ::mdef/help "Total number of jobs pushed to a worker queue. Counts pushes, not claims: compare with the _count of penpot_jobs_claim_wait_ms."
-    ::mdef/labels ["name"]
+   :jobs-reconciled
+   {::mdef/name "penpot_jobs_reconciled_total"
+    ::mdef/help "PostgreSQL job reconciliation outcomes by reason."
+    ::mdef/labels ["name" "reason"]
     ::mdef/type :counter}
 
    :jobs-retries
@@ -322,7 +322,7 @@
 
    :jobs-claim-wait-timing
    {::mdef/name "penpot_jobs_claim_wait_ms"
-    ::mdef/help "Time from job scheduling to worker claim (milliseconds). Its _count counts claims, not pushes: compare with penpot_jobs_dispatched_total."
+    ::mdef/help "Time from job eligibility to worker claim (milliseconds)."
     ::mdef/labels ["name"]
     ::mdef/type :histogram
     ::mdef/buckets [1 10 50 100 500 1000 5000 10000 30000 60000 300000 600000]}
@@ -340,20 +340,6 @@
     ::mdef/labels ["name" "outcome"]
     ::mdef/type :histogram
     ::mdef/buckets [10 50 100 500 1000 5000 10000 30000 60000 300000 600000 3600000]}
-
-   :jobs-dispatcher-batch-timing
-   {::mdef/name "penpot_jobs_dispatcher_batch_ms"
-    ::mdef/help "Dispatcher batch processing time (milliseconds)."
-    ::mdef/labels ["stage" "outcome"]
-    ::mdef/type :histogram
-    ::mdef/buckets [1 10 50 100 500 1000 5000 10000 30000 60000]}
-
-   :jobs-dispatcher-batch-size
-   {::mdef/name "penpot_jobs_dispatcher_batch_size"
-    ::mdef/help "Number of jobs in a dispatcher queue batch."
-    ::mdef/labels ["queue"]
-    ::mdef/type :histogram
-    ::mdef/buckets [1 5 10 25 50 100 250 500 1000]}
 
    :jobs-gc-rows
    {::mdef/name "penpot_jobs_gc_rows_total"
@@ -777,6 +763,7 @@
 
    :app.jobs.gc/job-def
    {::db/pool     (ig/ref ::db/pool)
+    ::mbus/msgbus (ig/ref ::mbus/msgbus)
     ::mtx/metrics (ig/ref ::mtx/metrics)}
 
    :app.tasks.telemetry/job-def
@@ -905,7 +892,8 @@
           :job :storage-pending-gc}
 
          {:cron #penpot/cron "0 0 0 * * ?" ;; daily
-          :job :jobs-gc}
+          :job :jobs-gc
+          :replay-safe true}
 
          {:cron #penpot/cron "0 30 */3,23 * * ?"
           :job :telemetry}
@@ -919,19 +907,22 @@
    {::jobs/defs               (ig/ref ::jobs/defs)
     ::db/pool                 (ig/ref ::db/pool)
     ::mtx/metrics             (ig/ref ::mtx/metrics)
+    ::migrations              (ig/ref :app.migrations/migrations)
     ::wrk/entries             (worker-cron-entries)}
 
-   ::wrk/dispatcher
-   {::rds/client  (ig/ref ::rds/client)
+   ::wrk/reconciler
+   {::jobs/defs   (ig/ref ::jobs/defs)
+    ::mbus/msgbus (ig/ref ::mbus/msgbus)
     ::mtx/metrics (ig/ref ::mtx/metrics)
     ::db/pool     (ig/ref ::db/pool)
-    ::wrk/tenant  (cf/get :tenant)}
+    ::wrk/tenant  (cf/get :tenant)
+    ::migrations  (ig/ref :app.migrations/migrations)}
 
    [::default ::wrk/runner]
    {::wrk/parallelism (cf/get :worker-default-parallelism 1)
     ::wrk/queue       :default
     ::wrk/tenant      (cf/get :tenant)
-    ::rds/client      (ig/ref ::rds/client)
+    ::migrations      (ig/ref :app.migrations/migrations)
     ::jobs/defs       (ig/ref ::jobs/defs)
     ::mtx/metrics     (ig/ref ::mtx/metrics)
     ::db/pool         (ig/ref ::db/pool)
@@ -941,7 +932,7 @@
    {::wrk/parallelism (cf/get :worker-webhook-parallelism 1)
     ::wrk/queue       :webhooks
     ::wrk/tenant      (cf/get :tenant)
-    ::rds/client      (ig/ref ::rds/client)
+    ::migrations      (ig/ref :app.migrations/migrations)
     ::jobs/defs       (ig/ref ::jobs/defs)
     ::mtx/metrics     (ig/ref ::mtx/metrics)
     ::db/pool         (ig/ref ::db/pool)
@@ -952,7 +943,7 @@
    {::wrk/parallelism (cf/get :worker-binfile-parallelism 1)
     ::wrk/queue       :binfile
     ::wrk/tenant      (cf/get :tenant)
-    ::rds/client      (ig/ref ::rds/client)
+    ::migrations      (ig/ref :app.migrations/migrations)
     ::jobs/defs       (ig/ref ::jobs/defs)
     ::mtx/metrics     (ig/ref ::mtx/metrics)
     ::db/pool         (ig/ref ::db/pool)
@@ -962,7 +953,7 @@
    {::wrk/parallelism (cf/get :worker-cron-parallelism 2)
     ::wrk/queue       :cron
     ::wrk/tenant      (cf/get :tenant)
-    ::rds/client      (ig/ref ::rds/client)
+    ::migrations      (ig/ref :app.migrations/migrations)
     ::jobs/defs       (ig/ref ::jobs/defs)
     ::mtx/metrics     (ig/ref ::mtx/metrics)
     ::db/pool         (ig/ref ::db/pool)
