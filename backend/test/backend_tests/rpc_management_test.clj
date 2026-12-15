@@ -353,6 +353,34 @@
         (let [rows (th/db-query :file {:project-id (:id project)})]
           (t/is (= 3 (count rows))))))))
 
+(t/deftest duplicate-file-owns-media-used-only-by-a-library-color
+  (let [profile (th/create-profile* 1)
+        file    (th/create-file* 1 {:profile-id (:id profile)
+                                    :project-id (:default-project-id profile)})
+        storage (configure-storage-backend (::sto/storage th/*system*))
+        object  (sto/put-object! storage {::sto/content (sto/content "color image")
+                                          :content-type "image/png"
+                                          :bucket "file-media-object"})
+        image   (th/create-file-media-object* {:file-id (:id file) :media-id (:id object)})
+        color   {:id (uuid/next)
+                 :name "Image color"
+                 :image (select-keys image [:id :width :height :mtype])}]
+    (update-file! :file-id (:id file)
+                  :profile-id (:id profile)
+                  :changes [{:type :add-color :color color}])
+    (let [{:keys [error result]} (th/command! {::th/type :duplicate-file
+                                               ::rpc/profile-id (:id profile)
+                                               :file-id (:id file)
+                                               :name "Copy"})
+          copy    (bfc/get-file th/*system* (:id result) :read-only? true)
+          copy-id (get-in copy [:data :colors (:id color) :image :id])
+          media   (th/db-get :file-media-object {:id copy-id})]
+      (t/is (nil? error))
+      (t/is (uuid? copy-id))
+      (t/is (not= (:id image) copy-id))
+      (t/is (= (:id result) (:file-id media)))
+      (t/is (= (:id object) (:media-id media))))))
+
 (t/deftest duplicate-file-does-not-touch-the-source-storage-object
   (let [profile (th/create-profile* 1 {:is-active true})
         project (th/create-project* 1 {:team-id (:default-team-id profile)

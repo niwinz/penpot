@@ -10284,6 +10284,10 @@ msgstr "Before automatic repair, %s"
 msgid "workspace.versions.restore-warning"
 msgstr "Do you want to restore this version?"
 
+#: src/app/main/data/workspace/versions.cljs:396
+msgid "workspace.versions.restore-media-unavailable"
+msgstr "This version could not be restored because some images are unavailable. Your current version has not changed."
+
 #: src/app/main/ui/workspace/sidebar.cljs:287
 msgid "workspace.versions.tab.actions"
 msgstr "Actions"

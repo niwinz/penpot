@@ -298,6 +298,48 @@
       (v3/import-files!)
       (:file-ids)))
 
+(t/deftest v3-round-trip-preserves-media-used-only-by-a-library-color
+  (let [profile (th/create-profile* 1)
+        file    (th/create-file* 1 {:profile-id (:id profile)
+                                    :project-id (:default-project-id profile)})
+        storage (stt/configure-storage-backend (::sto/storage th/*system*))
+        object  (sto/put-object! storage {::sto/content (sto/content "color image")
+                                          :content-type "image/png"
+                                          :bucket "file-media-object"})
+        image   (th/create-file-media-object* {:file-id (:id file) :media-id (:id object)})
+        color   {:id (uuid/next)
+                 :name "Image color"
+                 :image (select-keys image [:id :width :height :mtype])}]
+    (update-file! :file-id (:id file)
+                  :profile-id (:id profile)
+                  :revn 0
+                  :changes [{:type :add-color :color color}])
+    (let [imported-id (first (import-bundle profile (export-file file)))
+          imported    (bfc/get-file th/*system* imported-id :read-only? true)
+          image-id    (get-in imported [:data :colors (:id color) :image :id])
+          media       (th/db-get :file-media-object {:id image-id})]
+      (t/is (uuid? image-id))
+      (t/is (not= (:id image) image-id))
+      (t/is (= imported-id (:file-id media)))
+      (t/is (some? (sto/get-object storage (:media-id media)))))))
+
+(t/deftest binfile-media-lookup-does-not-include-another-files-color-only-media
+  (let [profile (th/create-profile* 1)
+        opts    {:profile-id (:id profile) :project-id (:default-project-id profile)}
+        file    (th/create-file* 1 opts)
+        other   (th/create-file* 2 opts)
+        storage (stt/configure-storage-backend (::sto/storage th/*system*))
+        object  (sto/put-object! storage {::sto/content (sto/content "color image")
+                                          :content-type "image/png"
+                                          :bucket "file-media-object"})
+        image   (th/create-file-media-object* {:file-id (:id other) :media-id (:id object)})
+        color   {:id (uuid/next)
+                 :name "Image color"
+                 :image (select-keys image [:id :width :height :mtype])}
+        file    (-> (bfc/get-file th/*system* (:id file) :realize? true :read-only? true)
+                    (assoc-in [:data :colors (:id color)] color))]
+    (t/is (empty? (bfc/get-file-media th/*system* file)))))
+
 (defn- read-manifest
   [path]
   (with-open [zip (ZipFile. (.toFile ^java.nio.file.Path path))]

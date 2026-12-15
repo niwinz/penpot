@@ -1484,6 +1484,207 @@
   (-> (bfc/get-file th/*system* file-id :migrate? false :realize? true)
       (select-keys [:data :revn :vern])))
 
+(defn- create-media-restore-fixture
+  [source-access]
+  (let [profile     (th/create-profile* 1)
+        owner       (if (= :private source-access) (th/create-profile* 2) profile)
+        file        (th/create-file* 1 {:profile-id (:id profile)
+                                        :project-id (:default-project-id profile)})
+        source      (th/create-file* 2 {:profile-id (:id owner)
+                                        :project-id (:default-project-id owner)})
+        file-id     (:id file)
+        profile-id  (:id profile)
+        storage     (sto/resolve th/*system*)
+        object      (sto/put-object! storage {::sto/content (sto/content "image bytes")
+                                              :content-type "image/svg+xml"
+                                              :bucket "file-media-object"})
+        thumbnail   (sto/put-object! storage {::sto/content (sto/content "thumbnail bytes")
+                                              :content-type "image/png"
+                                              :bucket "file-media-object"})
+        owned       (th/create-file-media-object* {:file-id file-id :media-id (:id object)})
+        media       (if (= :own source-access)
+                      owned
+                      (th/create-file-media-object* {:file-id (:id source)
+                                                     :media-id (:id object)
+                                                     :is-local false}))
+        media-id    (:id media)
+        page-id     (first (get-in file [:data :pages]))
+        other-page  (uuid/next)
+        shape-id    (uuid/next)
+        color-id    (uuid/next)
+        image       (select-keys media [:id :width :height :mtype])
+        shape       (assoc (:obj (th/add-rect-change page-id shape-id))
+                           :fills [{:fill-image image}]
+                           :strokes [{:stroke-image image}])
+        _           (th/db-update! :file-media-object {:thumbnail-id (:id thumbnail)} {:id media-id})
+        _           (update-file! :profile-id profile-id :file-id file-id
+                                  :changes [{:type :add-page :id other-page :name "Unchanged page"}])
+        original    (bfc/get-file th/*system* file-id :migrate? false)
+        snapshot    (db/tx-run! th/*system*
+                                (fn [cfg]
+                                  (fdata/with-pointers cfg
+                                    (let [file (bfc/get-file cfg file-id :migrate? false :lock-for-update? true)
+                                          file (-> file
+                                                   (assoc-in [:data :media media-id] media)
+                                                   (assoc-in [:data :colors color-id] {:id color-id :name "Image paint" :image image})
+                                                   (assoc-in [:data :pages-index page-id :objects shape-id] shape)
+                                                   (update-in [:data :pages-index page-id :objects uuid/zero :shapes] conj shape-id))]
+                                      (bfc/update-file! cfg file)
+                                      (fsnap/create! cfg (bfc/get-file cfg file-id :migrate? false)
+                                                     {:created-by "user" :profile-id profile-id})))))
+        params      {:file-id file-id :id (:id snapshot)}]
+    ;; The saved version retains its own content while the head moves on.
+    (db/tx-run! th/*system* (fn [cfg]
+                              (let [file (bfc/get-file cfg file-id :migrate? false :lock-for-update? true)]
+                                (bfc/update-file! cfg (assoc file :data (:data original))))))
+    (th/db-insert! :file-thumbnail {:file-id file-id :revn 1 :media-id (:id thumbnail)})
+    (th/db-insert! :file-tagged-object-thumbnail
+                   {:file-id file-id :tag "frame" :object-id (str shape-id) :media-id (:id thumbnail)})
+    {:params params
+     :profile-id profile-id
+     :owned owned
+     :media (assoc media :thumbnail-id (:id thumbnail))
+     :object object
+     :thumbnail thumbnail
+     :page-id page-id
+     :other-page other-page
+     :shape-id shape-id
+     :color-id color-id}))
+
+(defn- get-media-restore-state
+  [file-id]
+  (let [where {:file-id file-id}
+        opts  {::db/remove-deleted false}
+        main  (th/db-get :file-data (assoc where :id file-id))]
+    {:head (get-live-content file-id)
+     :main (update (select-keys main [:modified-at :backend :data :storage-object-id]) :data seq)
+     :media (set (th/db-query :file-media-object where opts))
+     :file-thumbnails (set (th/db-query :file-thumbnail where opts))
+     :object-thumbnails (set (th/db-query :file-tagged-object-thumbnail where opts))}))
+
+(defn- check-rejected-media-restore
+  [{:keys [params profile-id]}]
+  (let [file-id (:file-id params)
+        before  (get-media-restore-state file-id)
+        sent    (atom [])
+        out     (with-redefs [mbus/pub! (fn [_ & {:keys [message]}] (swap! sent conj message))]
+                  (post-rpc :restore-file-snapshot profile-id params))]
+    (t/is (empty? (filter #(= :file-restored (:type %)) @sent)))
+    (t/is (= before (get-media-restore-state file-id)))
+    out))
+
+(t/deftest restore-copies-readable-media-under-a-fresh-destination-id
+  (let [{:keys [params profile-id owned media page-id other-page shape-id color-id]}
+        (create-media-restore-fixture :readable)
+        file-id  (:file-id params)
+        snapshot (fsnap/get-snapshot th/*system* file-id (:id params))
+        before   (:data snapshot)
+        response (post-rpc :restore-file-snapshot profile-id params)
+        live     (bfc/get-file th/*system* file-id :migrate? false)
+        data     (:data (fdata/realize th/*system* live))
+        [id]     (keys (:media data))
+        copied   (th/db-get :file-media-object {:id id})
+        attrs    [:is-local :name :media-id :thumbnail-id :width :height :mtype]]
+    (t/is (= 204 (::yres/status response)))
+    (t/is (and (uuid? id) (not= id (:id media)) (not= id (:id owned))))
+    (t/is (= file-id (:file-id copied)))
+    (t/is (= (select-keys media attrs) (select-keys copied attrs)))
+    (t/is (= file-id (get-in data [:media id :file-id])))
+    (t/is (= id (get-in data [:pages-index page-id :objects shape-id :fills 0 :fill-image :id])))
+    (t/is (= id (get-in data [:pages-index page-id :objects shape-id :strokes 0 :stroke-image :id])))
+    (t/is (= id (get-in data [:colors color-id :image :id])))
+    (t/is (= (pmap/get-id (get-in before [:pages-index other-page]))
+             (pmap/get-id (get-in live [:data :pages-index other-page]))))
+    (t/is (not= (pmap/get-id (get-in before [:pages-index page-id]))
+                (pmap/get-id (get-in live [:data :pages-index page-id]))))
+    (t/is (= #{(:id media)}
+             (set (keys (:media (:data (fsnap/get-snapshot th/*system* file-id (:id params))))))))
+    (t/is (= (:file-id media) (:file-id (th/db-get :file-media-object {:id (:id media)}))))))
+
+(t/deftest restore-reuses-owned-media
+  (let [{:keys [params profile-id media]} (create-media-restore-fixture :own)
+        file-id (:file-id params)]
+    (t/is (= 204 (::yres/status (post-rpc :restore-file-snapshot profile-id params))))
+    (t/is (= #{(:id media)} (set (keys (get-in (get-live-content file-id) [:data :media])))))
+    (t/is (= [(:id media)] (mapv :id (th/db-query :file-media-object {:file-id file-id}))))))
+
+(t/deftest restore-rejects-media-without-direct-read-permission
+  (let [fixture (create-media-restore-fixture :private)
+        out     (check-rejected-media-restore fixture)]
+    (t/is (= 400 (::yres/status out)))
+    (t/is (= {:type :validation
+              :code :snapshot-media-unavailable
+              :hint "a snapshot image is unavailable"}
+             (::yres/body out)))))
+
+(t/deftest internal-restore-does-not-copy-foreign-media-without-authorization
+  (let [{:keys [params]} (create-media-restore-fixture :readable)
+        {:keys [file-id id]} params
+        before (get-media-restore-state file-id)
+        error  (try
+                 (db/tx-run! th/*system* fsnap/restore! file-id id :operator true)
+                 (catch clojure.lang.ExceptionInfo cause cause))]
+    (t/is (th/ex-of-code? error :snapshot-media-unavailable))
+    (t/is (= before (get-media-restore-state file-id)))))
+
+(t/deftest restore-rejects-a-marked-media-row-even-with-another-row-for-the-same-bytes
+  (let [{:keys [media] :as fixture} (create-media-restore-fixture :readable)]
+    (th/db-update! :file-media-object {:deleted-at (ct/in-future {:days 1})} {:id (:id media)})
+    (t/is (= :snapshot-media-unavailable (:code (::yres/body (check-rejected-media-restore fixture)))))))
+
+(t/deftest restore-rejects-missing-physical-image-bytes
+  (let [{:keys [object] :as fixture} (create-media-restore-fixture :own)
+        storage (sto/resolve th/*system*)]
+    (Files/delete ^Path (sto/get-object-path storage object))
+    (t/is (= :snapshot-media-unavailable (:code (::yres/body (check-rejected-media-restore fixture)))))))
+
+(t/deftest restore-rejects-a-marked-original-with-bytes-still-present
+  (let [{:keys [object] :as fixture} (create-media-restore-fixture :own)]
+    (th/db-update! :storage-object {:deleted-at (ct/in-future {:days 1})} {:id (:id object)})
+    (t/is (= :snapshot-media-unavailable (:code (::yres/body (check-rejected-media-restore fixture)))))))
+
+(defn- check-restore-without-optional-thumbnail
+  [{:keys [params profile-id media]}]
+  (let [file-id (:file-id params)
+        out     (post-rpc :restore-file-snapshot profile-id params)]
+    (t/is (= 204 (::yres/status out)))
+    (let [[id]  (keys (get-in (get-live-content file-id) [:data :media]))
+          local (th/db-get :file-media-object {:id id :file-id file-id})]
+      (t/is (some? local))
+      (t/is (= (:media-id media) (:media-id local)))
+      (t/is (nil? (:thumbnail-id local)))
+      (t/is (= (:thumbnail-id media) (:thumbnail-id (th/db-get :file-media-object {:id (:id media)})))))))
+
+(t/deftest restore-keeps-the-original-if-optional-thumbnail-bytes-are-missing
+  (let [{:keys [thumbnail] :as fixture} (create-media-restore-fixture :readable)
+        storage (sto/resolve th/*system*)]
+    (Files/delete ^Path (sto/get-object-path storage thumbnail))
+    (check-restore-without-optional-thumbnail fixture)))
+
+(t/deftest restore-omits-an-optional-thumbnail-marked-for-deletion
+  (let [{:keys [thumbnail] :as fixture} (create-media-restore-fixture :readable)]
+    (th/db-update! :storage-object {:deleted-at (ct/in-future {:days 1})} {:id (:id thumbnail)})
+    (check-restore-without-optional-thumbnail fixture)))
+
+(t/deftest restore-does-not-classify-storage-access-errors-as-missing-images
+  (let [fixture (create-media-restore-fixture :own)
+        out     (with-redefs [sto/get-object-path (fn [_ _] (throw (AccessDeniedException. "test image")))]
+                  (check-rejected-media-restore fixture))]
+    (t/is (= 500 (::yres/status out)))
+    (t/is (not= :snapshot-media-unavailable (:code (::yres/body out))))))
+
+(t/deftest restore-rechecks-source-visibility-after-probing-storage
+  (let [{:keys [media object] :as fixture} (create-media-restore-fixture :readable)
+        get-path sto/get-object-path
+        out      (with-redefs [sto/get-object-path
+                               (fn [storage candidate]
+                                 (when (= (:id object) (:id candidate))
+                                   (th/db-update! :file {:deleted-at (ct/in-future {:days 1})}
+                                                  {:id (:file-id media)}))
+                                 (get-path storage candidate))]
+                   (check-rejected-media-restore fixture))]
+    (t/is (= :snapshot-media-unavailable (:code (::yres/body out))))))
+
 (defn- create-fragmented-restore-fixture
   []
   (let [[file params] (create-restore-fixture)

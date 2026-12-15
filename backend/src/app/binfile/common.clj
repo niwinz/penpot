@@ -779,13 +779,20 @@
     file))
 
 (def sql:get-file-media
-  "SELECT * FROM file_media_object WHERE id = ANY(?)")
+  "SELECT * FROM file_media_object
+    WHERE id = ANY(?)
+      AND (file_id = ? OR id = ANY(?))")
 
 (defn get-file-media*
   [{:keys [::db/conn] :as cfg} {:keys [data id] :as file}]
-  (let [used (cfh/collect-used-media data)
-        used (db/create-array conn "uuid" used)]
-    (->> (db/exec! conn [sql:get-file-media used])
+  (let [used   (cfh/collect-used-media data)
+        ;; A color-only reference must not expand the source file's media access.
+        all    (into used (comp (keep (comp :id :image)) (filter uuid?))
+                     (vals (:colors data)))]
+    (->> (db/exec! conn [sql:get-file-media
+                         (db/create-array conn "uuid" all)
+                         id
+                         (db/create-array conn "uuid" used)])
          (mapv (fn [row] (assoc row :file-id id))))))
 
 (defn get-file-media

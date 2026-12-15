@@ -504,6 +504,8 @@ Each storage object has:
 
 File media references are stored at `files/{file-id}/media/{media-id}.json`.
 
+An export includes the media reference for an image that belongs to the exported file even when only a library color uses it. The color points to the file media reference; that reference points to the binary object in `objects/`.
+
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `id` | UUID | Yes | Media identifier |
@@ -512,7 +514,7 @@ File media references are stored at `files/{file-id}/media/{media-id}.json`.
 | `height` | integer | Yes | Image height |
 | `mtype` | string | Yes | MIME type |
 | `mediaId` | UUID | Yes | Reference to storage object |
-| `thumbnaillId` | UUID | No | Reference to thumbnail |
+| `thumbnailId` | UUID | No | Reference to thumbnail |
 | `isLocal` | boolean | No | Whether media is local to file |
 
 ### Thumbnails

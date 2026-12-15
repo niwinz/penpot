@@ -479,6 +479,34 @@
                         (doseq [check @deferred] (check))
                         (done))))))
 
+(t/deftest unavailable-snapshot-media-warns-and-returns-to-the-live-file
+  (let [file-id    (uuid/next)
+        version-id (uuid/next)
+        opening    {:current-file-id file-id :workspace-load-id (uuid/next)}
+        backup     {:id file-id :revn 10}
+        errors     (atom [])
+        store      (ptk/store {:state (assoc opening
+                                             :files {file-id {:id file-id :revn 5}}
+                                             :workspace-global {:read-only? true :preview-id version-id}
+                                             :workspace-versions {:backup backup
+                                                                  :preview {:opening opening
+                                                                            :phase :preview
+                                                                            :token (uuid/next)}})
+                               :on-error #(swap! errors conj %)})]
+    (try
+      (with-redefs [refs/persistence (atom {:status :saved})
+                    rp/cmd! (mock/stub (fn [_ _]
+                                         (rx/throw (ex-info "Image unavailable"
+                                                            {:type :validation :code :snapshot-media-unavailable}))))]
+        (ptk/emit! store (versions/enter-restore version-id))
+        (ptk/emit! store (versions/confirm-restore (:token (versions/get-version-controls @store))))
+        (t/is (= :warning (get-in @store [:notification :level])))
+        (t/is (empty? @errors))
+        (t/is (= backup (get-in @store [:files file-id])))
+        (t/is (nil? (get-in @store [:workspace-global :preview-id])))
+        (t/is (nil? (versions/get-version-controls @store))))
+      (finally (rx/dispose! store)))))
+
 (t/deftest successful-restore-clears-preview-only-after-loading
   (let [file-id (uuid/next)
         opening {:current-file-id file-id :workspace-load-id (uuid/next)}

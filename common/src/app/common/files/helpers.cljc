@@ -663,9 +663,11 @@
   [data lookup-index]
   (letfn [(process-map-form [form]
             (cond-> form
-              ;; Relink image shapes
+              ;; SVG image elements also store image metadata on a rect.
               (and (map? (:metadata form))
-                   (= :image (:type form)))
+                   (or (= :image (:type form))
+                       (and (= :rect (:type form))
+                            (some? (:svg-viewbox form)))))
               (update-in [:metadata :id] lookup-index)
 
               ;; Relink paths with fill image

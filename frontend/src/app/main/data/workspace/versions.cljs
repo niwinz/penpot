@@ -392,7 +392,9 @@
                        (rx/catch (fn [cause]
                                    (rx/concat
                                     (rx/of (close-restore token :restoring))
-                                    (rx/throw cause))))))
+                                    (if (= :snapshot-media-unavailable (:code (ex-data cause)))
+                                      (rx/of (ntf/warn (tr "workspace.versions.restore-media-unavailable")))
+                                      (rx/throw cause)))))))
                  (rx/take-until (workspace-replacement stream)))))))))
 
 (defn confirm-restore

@@ -7,8 +7,28 @@
 (ns common-tests.files.helpers-test
   (:require
    [app.common.files.helpers :as cfh]
+   [app.common.files.shapes-builder :as cfsb]
    [app.common.uuid :as uuid]
    [clojure.test :as t]))
+
+(t/deftest relink-refs-remaps-svg-image-metadata-and-fill-together
+  (let [source (uuid/next)
+        target (uuid/next)
+        url    "image.png"
+        image  {:id source :width 40 :height 30 :mtype "image/png"}
+        shape  (cfsb/create-image-shape "Image" uuid/zero
+                                        {:x 0 :y 0 :image-data {url image}}
+                                        {:attrs {:href url :x 0 :y 0 :width 40 :height 30}})
+        result (cfh/relink-refs shape #(if (= source %) target %))]
+    (t/is (= :rect (:type result)))
+    (t/is (= target (get-in result [:metadata :id])))
+    (t/is (= target (get-in result [:fills 0 :fill-image :id])))))
+
+(t/deftest relink-refs-leaves-non-svg-rectangle-metadata-alone
+  (let [source (uuid/next)
+        target (uuid/next)
+        shape  {:type :rect :metadata {:id source}}]
+    (t/is (= shape (cfh/relink-refs shape #(if (= source %) target %))))))
 
 (t/deftest test-generate-unique-name
   (t/testing "Test unique name generation"

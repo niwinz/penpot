@@ -84,6 +84,7 @@
                      (proj/check-edition-permissions! conn profile-id project-id))
         ;; Migrate the source in memory: the shared lock cannot be upgraded.
         file       (bfc/get-file cfg file-id :realize? true :read-only? true)
+        fmeds      (bfc/get-file-media cfg file)
         file       (-> file
                        (update :id bfc/lookup-index)
                        (update :project-id bfc/lookup-index)
@@ -92,8 +93,7 @@
                        (cond-> (true? reset-shared-flag)
                          (assoc :is-shared false)))
 
-        flibs  (bfc/get-files-rels cfg #{file-id})
-        fmeds  (bfc/get-file-media cfg file)]
+        flibs      (bfc/get-files-rels cfg #{file-id})]
 
     (vswap! bfc/*state* update :index bfc/update-index fmeds :id)
 

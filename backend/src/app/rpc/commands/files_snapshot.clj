@@ -156,7 +156,8 @@
 
 (sv/defmethod ::restore-file-snapshot
   "Restore a readable snapshot without creating a prior-state backup.
-  Reject a file that changed after this request observed its revision."
+   Reject a file that changed after this request observed its revision or
+   a version that uses images that cannot be restored."
   {::doc/added "1.20"
    ::sm/params schema:restore-file-snapshot
    ::climit/id [[:restore-file-snapshot/by-profile ::rpc/profile-id]
@@ -164,7 +165,12 @@
   [{:keys [::db/pool ::mbus/msgbus] :as cfg} {:keys [::rpc/profile-id ::rpc/session-id file-id id]}]
   (files/check-edition-permissions! pool profile-id file-id)
   ;; Do not overwrite an edit that landed after this restore observed the head.
-  (let [expected-revn (:revn (bfc/get-minimal-file pool file-id))]
+  (let [expected-revn    (:revn (bfc/get-minimal-file pool file-id))
+        ;; The same direct read predicate used by clone-file-media-object.
+        ;; Do not grant access through a viewer link or library dependency.
+        can-read-source? (fn [cfg source-id]
+                           (files/has-read-permissions? cfg profile-id source-id))
+        media-preflight  (fsnap/prepare-restore-media cfg file-id id can-read-source?)]
     (db/tx-run! cfg
                 (fn [cfg]
                   ;; Keep the restore's nonblocking file lock before locking
@@ -175,7 +181,11 @@
                               :hint "the file is currently locked by another operation, retry later"))
                   (lock-editable-file-path cfg profile-id file-id)
                   (let [{:keys [vern created-at created-by label]}
-                        (fsnap/restore! cfg file-id id :expected-revn expected-revn :with-version-info true)]
+                        (fsnap/restore! cfg file-id id
+                                        :expected-revn expected-revn
+                                        :with-version-info true
+                                        :can-read-source? can-read-source?
+                                        :media-preflight media-preflight)]
                     ;; Peers name the restored version by its label when a
                     ;; user named it, else by its date
                     (db/after-commit

@@ -616,10 +616,11 @@
         mobj    (upload-image profile-id (:id other))
         shape-a (uuid/next)
         shape-b (uuid/next)
-        commit1 (commit (th/add-rect-change page-id shape-a))
-        commit2 (commit (add-image-rect page-id shape-b mobj)
-                        (break-parent page-id shape-a))
-        out     (update-file ctx {:changes-with-metadata [commit1 commit2]})]
+        commit1 (th/editor-commit [(th/add-rect-change page-id shape-a)] 0)
+        commit2 (th/editor-commit [(add-image-rect page-id shape-b mobj)
+                                   (break-parent page-id shape-a)] 0)
+        out     (update-file ctx {::th/type :update-file-v2
+                                  :commits [commit1 commit2]})]
 
     (t/is (nil? (:error out)))
     (t/is (= [(:commit-id commit2)] (-> out :result :rejected :commit-ids)))
@@ -628,8 +629,9 @@
       (t/is (empty? (th/db-query :file-media-object {:file-id file-id}))))
 
     (t/testing "the same image in an accepted commit does"
-      (let [out (update-file ctx {:revn 1
-                                  :changes-with-metadata [(commit (add-image-rect page-id shape-b mobj))]})]
+      (let [out (update-file ctx {::th/type :update-file-v2
+                                  :revn 1
+                                  :commits [(th/editor-commit [(add-image-rect page-id shape-b mobj)] 1)]})]
         (t/is (nil? (:error out)))
         (t/is (nil? (-> out :result :rejected)))
         (t/is (= 1 (count (th/db-query :file-media-object {:file-id file-id}))))))))

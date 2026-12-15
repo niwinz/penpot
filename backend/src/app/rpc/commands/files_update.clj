@@ -22,6 +22,7 @@
    [app.config :as cf]
    [app.db :as db]
    [app.features.fdata :as fdata]
+   [app.features.file-change-media-refs :as media-refs]
    [app.features.file-changes :as fchanges]
    [app.features.file-lifecycle :as lifecycle]
    [app.features.file-migrations :as fmigr]
@@ -715,6 +716,7 @@
           (binding [cfeat/*current*  features
                     cfeat/*previous* (:features file)]
             (update-file-data! (assoc cfg ::save-version response-version
+                                      ::save-profile-id profile-id
                                       ::classify-catch-up can-classify?)
                                file
                                process-changes-and-validate
@@ -722,11 +724,15 @@
 
           ;; Lock the hierarchy before relinking media or persisting any data.
           _ (lock-save-path conn profile-id file team-features-to-add)
-          media-refs (::media-refs file)
-          file (dissoc file ::media-refs)
-          file (if (seq media-refs)
-                 (relink-media (assoc cfg ::save-version response-version) file media-refs)
+          refs (::media-refs file)
+          media-copies (::media-copies file)
+          file (dissoc file ::media-refs ::media-copies)
+          file (if (and (::repair file) (seq media-copies) (seq refs))
+                 (relink-media file refs (update-vals media-copies :id))
                  file)
+
+          _ (doseq [row (vals media-copies)]
+              (db/insert! conn :file-media-object row {::db/return-keys false}))
 
           ;; Only the accepted changes are stored and broadcast
           redo-changes         (::redo-changes file)
@@ -734,7 +740,8 @@
           rejected             (::rejected file)
           repair               (::repair file)
           media-relink-changes (::media-relink-changes file)
-          media-relinked       (some? media-relink-changes)
+          ;; With a repair, the editor otherwise replays its own original redo.
+          media-relinked       (and repair (seq media-copies))
           catch-up-vern        (::catch-up-vern file)
           file                 (dissoc file ::redo-changes ::accepted-commits ::rejected
                                        ::repair ::media-relink-changes ::catch-up-vern)
@@ -838,6 +845,9 @@
       (with-meta (cond-> (if v2?
                            (get-update-file-v2-result cfg params revn revisions repair rejected media-relinked)
                            {:revn revn :lagged (get-lagged-changes cfg params)})
+                   (and v2? rejected (seq media-copies))
+                   (assoc :recovery {:mode :reload})
+
                    media-relinked
                    (assoc :media-relinked true)
 
@@ -1118,6 +1128,64 @@
                              (cpc/process-changes changes)
                              (d/without-nils))))))
 
+(defn- check-legacy-media-ownership
+  [{:keys [::db/conn ::save-version]} file-id changes]
+  ;; The legacy client cannot reconcile IDs the server rewrites in its own edit.
+  (when (= :v1 save-version)
+    (let [ids (media-refs/get-redo-media-ids changes)]
+      (when (and (seq ids)
+                 (:foreign-media
+                  (db/exec-one! conn ["SELECT EXISTS (
+                                         SELECT 1 FROM file_media_object
+                                          WHERE id = ANY(?::uuid[]) AND file_id <> ?
+                                       ) AS foreign_media"
+                                      (db/create-array conn "uuid" ids) file-id])))
+        (ex/raise :type :validation
+                  :code :foreign-file-media
+                  :hint "reload the file before saving an image from another file")))))
+
+(defn- get-media-copies
+  [{:keys [::db/conn ::save-profile-id] :as cfg} file-id changes]
+  (let [ids (media-refs/get-redo-media-ids changes)]
+    (when (seq ids)
+      (let [rows (lifecycle/lock-rows
+                  db/exec! conn
+                  ["SELECT * FROM file_media_object
+                     WHERE id = ANY(?::uuid[]) AND file_id <> ?
+                     ORDER BY id FOR SHARE NOWAIT"
+                   (db/create-array conn "uuid" ids) file-id])
+            deny #(ex/raise :type :validation
+                            :code :foreign-file-media
+                            :hint "an image from another file could not be copied")]
+        (when (some :deleted-at rows)
+          (deny))
+        (doseq [source-id (into #{} (map :file-id) rows)]
+          (try
+            (files/check-read-permissions! cfg save-profile-id source-id)
+            (catch clojure.lang.ExceptionInfo cause
+              (if (= :not-found (:type (ex-data cause)))
+                (deny)
+                (throw cause)))))
+        (into {} (map (fn [{:keys [id] :as row}]
+                        [id (-> row
+                                (assoc :id (uuid/next) :file-id file-id)
+                                (dissoc :created-at :deleted-at))]))
+              rows)))))
+
+(defn- prepare-edit
+  "Authorize copies before applying the edit, but write only the accepted
+  attempt's copies when the save publishes."
+  [cfg file changes commits]
+  (check-legacy-media-ownership cfg (:id file) changes)
+  (let [copies (when (= :v2 (::save-version cfg))
+                 (get-media-copies cfg (:id file) changes))]
+    (if (seq copies)
+      (let [id-map (update-vals copies :id)]
+        {::redo-changes      (media-refs/remap-redo-media-ids changes id-map)
+         ::accepted-commits (mapv #(update % :redo-changes media-refs/remap-redo-media-ids id-map) commits)
+         ::media-copies     copies})
+      {::redo-changes changes ::accepted-commits commits})))
+
 (defn- apply-changes
   [cfg file libs changes skip-validate]
   (let [file (apply-redo-changes cfg file changes)]
@@ -1205,8 +1273,9 @@
   (let [prefix       (subvec commits 0 n)
         redo-changes (flatten-redo-changes prefix)]
     (try
-      (let [file (apply-changes cfg file libs redo-changes skip-validate)]
-        {:file    (assoc file ::redo-changes redo-changes ::accepted-commits prefix)
+      (let [edit (prepare-edit cfg file redo-changes prefix)
+            file (apply-changes cfg file libs (::redo-changes edit) skip-validate)]
+        {:file    (merge file edit)
          :tracked @pmap/*tracked*
          :refs    @state})
       (catch Throwable cause
@@ -1268,7 +1337,7 @@
 (defn- repair-before-edit
   "Repairs preexisting damage in the affected data, then reapplies and
    validates the submitted changes on the repaired base."
-  [cfg original libs changes]
+  [cfg original libs changes commits]
   (try
     (when-let [errors (fdata/with-untracked
                         (val/validate-file-affected original libs changes))]
@@ -1286,15 +1355,17 @@
           (do
             ;; Collect media refs from the edit, not intermediate repair passes.
             (reset! cpc/*state* {})
-            (let [file (with-validation-timing cfg :reprocess-changes-ms "reprocess-changes"
-                         (update (:file result) :data
-                                 #(d/without-nils (cpc/process-changes % changes))))]
+            (let [edit    (prepare-edit cfg original changes commits)
+                  changes (::redo-changes edit)
+                  file    (with-validation-timing cfg :reprocess-changes-ms "reprocess-changes"
+                            (update (:file result) :data
+                                    #(d/without-nils (cpc/process-changes % changes))))]
               (fdata/with-untracked
                 (val/validate-file-affected! file libs (into fixes changes))
                 (when (contains? cf/flags :file-schema-validation)
                   (with-validation-timing cfg :validate-schema-ms "validate-schema"
                     (val/validate-file-schema! file))))
-              {:file file :changes fixes :errors errors})))))
+              {:file (merge file edit) :changes fixes :errors errors})))))
     (catch Throwable cause
       (when-not (change-failure? cause)
         (throw cause))
@@ -1390,13 +1461,10 @@
                    (not skip-validate))
           (reset! pmap/*tracked* tracked)
           (reset! cpc/*state* {})
-          (repair-before-edit cfg original (or libs {}) changes))]
+          (repair-before-edit cfg original (or libs {}) changes commits))]
     (cond
       (some? repaired)
-      (assoc (:file repaired)
-             ::redo-changes changes
-             ::accepted-commits commits
-             ::repair (dissoc repaired :file))
+      (assoc (:file repaired) ::repair (dissoc repaired :file))
 
       (and (some? commits)
            (change-failure? cause))
@@ -1439,11 +1507,13 @@
           media-refs)))
 
 (defn- relink-media
-  [cfg file media-refs]
-  (let [relinked (bfc/update-media-references! cfg file media-refs)
-        repair   (::repair file)
-        changes  (when (and (= :v2 (::save-version cfg)) repair)
-                   (get-media-relink-changes file relinked media-refs))]
+  [file refs id-map]
+  (let [refs     (filter #(contains? id-map (:id %)) refs)
+        relinked (reduce (fn [file {:keys [page-id shape-id]}]
+                           (d/update-in-when file [:data :pages-index page-id :objects shape-id]
+                                             media-refs/remap-shape-media-ids id-map))
+                         file refs)
+        changes  (get-media-relink-changes file relinked refs)]
     (cond-> relinked
       (seq changes) (assoc ::media-relink-changes changes))))
 
@@ -1492,8 +1562,9 @@
           (when (and (next commits) schema-check?)
             (decode-objects file changes))
           (try
-            (assoc (apply-changes cfg file libs changes skip-validate)
-                   ::redo-changes changes ::accepted-commits commits)
+            (let [edit (prepare-edit cfg file changes commits)]
+              (merge (apply-changes cfg file libs (::redo-changes edit) skip-validate)
+                     edit))
             (catch Throwable cause
               (repair-or-reject cfg original file libs changes commits skip-validate tracked cause))))]
 
@@ -1504,6 +1575,7 @@
              (not (::file-migrated cfg))
              (not (::repair file))
              (not (::rejected file))
+             (not (seq (::media-copies file)))
              (exactly-reproducible-redo? (:data original) (:data file) (::redo-changes file)))
         (assoc ::catch-up-vern (:vern original))))))
 

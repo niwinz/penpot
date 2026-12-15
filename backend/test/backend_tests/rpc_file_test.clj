@@ -2572,30 +2572,36 @@
        :id c-id
        :anotation nil}])
 
-    ;; Instanciate a component in a different file
-    (update-file!
-     :file-id (:id file-2)
-     :profile-id (:id profile)
-     :revn 0
-     :vern 0
-     :changes
-     [{:type :add-obj
-       :page-id f2-page-id
-       :id s-id-2
-       :parent-id uuid/zero
-       :frame-id uuid/zero
-       :components-v2 true
-       :obj (cts/setup-shape
-             {:id s-id-2
-              :name "Board"
-              :frame-id uuid/zero
-              :parent-id uuid/zero
-              :type :frame
-              :fills fills
-              :main-instance false
-              :component-root true
-              :component-file (:id file-1)
-              :component-id c-id})}])
+    ;; Instantiate a library component using the save protocol that can
+    ;; reconcile media IDs assigned to the destination file.
+    (let [shape (cts/setup-shape
+                 {:id s-id-2
+                  :name "Board"
+                  :frame-id uuid/zero
+                  :parent-id uuid/zero
+                  :type :frame
+                  :fills fills
+                  :main-instance false
+                  :component-root true
+                  :component-file (:id file-1)
+                  :component-id c-id})
+          add   {:type :add-obj
+                 :page-id f2-page-id
+                 :id s-id-2
+                 :parent-id uuid/zero
+                 :frame-id uuid/zero
+                 :components-v2 true
+                 :obj shape}
+          out   (th/command! {::th/type :update-file-v2
+                              ::rpc/profile-id (:id profile)
+                              :id (:id file-2)
+                              :session-id (uuid/random)
+                              :revn 0
+                              :vern 0
+                              :features cfeat/supported-features
+                              :commits [(th/editor-commit [add] 0)]})]
+      (t/is (th/success? out))
+      (t/is (false? (get-in out [:result :edit-matches-request]))))
 
     ;; Check that file media object references are present for both objects
     ;; the original one and the instance.

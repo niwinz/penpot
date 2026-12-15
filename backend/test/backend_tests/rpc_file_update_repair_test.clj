@@ -649,6 +649,74 @@
         (t/is (= "first edit" (get-in stored [:data :pages-index page-id :objects shape-b :name])))
         (t/is (= "renamed page" (get-in stored [:data :pages-index page-id :name])))))))
 
+(t/deftest transit-v2-saves-a-library-color-with-local-media-in-main-and-redo
+  (with-http-router
+    (fn [origin]
+      (let [{:keys [profile file-id]} (setup-file)
+            library (th/create-file* 2 {:profile-id (:id profile)
+                                        :project-id (:default-project-id profile)
+                                        :is-shared true})
+            _       (th/link-file-to-library* {:file-id file-id :library-id (:id library)})
+            source  (create-image (:id library))
+            color   {:id (uuid/next)
+                     :name "Image color"
+                     :image (select-keys source [:id :width :height :mtype])}
+            n       (:revn (stored-file file-id))
+            edit    (th/editor-commit [{:type :add-color :color color}] n)
+            params  {:session-id (uuid/next) :revn n :vern 0
+                     :features cfeat/supported-features :commits [edit]}
+            [status result] (http-file-request origin (make-session-token profile)
+                                               file-id :update-file-v2 params)
+            row     (peek (change-rows file-id))
+            stored  (stored-file file-id)
+            local   (get-in stored [:data :colors (:id color) :image :id])
+            media   (th/db-get :file-media-object {:id local})
+            redo    (assoc-in (first (:changes edit)) [:color :image :id] local)]
+        (t/is (= 200 status))
+        (t/is (false? (:edit-matches-request result)))
+        (t/is (uuid? local))
+        (t/is (not= (:id source) local))
+        (t/is (= file-id (:file-id media)))
+        (t/is (= (:media-id source) (:media-id media)))
+        (t/is (= {:commits [(assoc (stored-commit edit) :redo-changes [redo])]}
+                 (get-payload row)))
+        (t/is (= [redo] (blob/decode (:changes row))))))))
+
+(t/deftest transit-v2-copies-only-media-in-the-accepted-prefix-and-requests-a-reload
+  (with-http-router
+    (fn [origin]
+      (let [{:keys [profile file-id]} (setup-file)
+            library (th/create-file* 2 {:profile-id (:id profile)
+                                        :project-id (:default-project-id profile)
+                                        :is-shared true})
+            _       (th/link-file-to-library* {:file-id file-id :library-id (:id library)})
+            other   (th/create-profile* 2)
+            private (th/create-file* 3 {:profile-id (:id other)
+                                        :project-id (:default-project-id other)})
+            source  (create-image (:id library))
+            denied  (create-image (:id private))
+            color   {:id (uuid/next) :name "Available"
+                     :image (select-keys source [:id :width :height :mtype])}
+            hidden  {:id (uuid/next) :name "Unavailable"
+                     :image (select-keys denied [:id :width :height :mtype])}
+            n       (:revn (stored-file file-id))
+            accepted (th/editor-commit [{:type :add-color :color color}] n)
+            refused  (th/editor-commit [{:type :add-color :color hidden}] n)
+            params   {:session-id (uuid/next) :revn n :vern 0
+                      :features cfeat/supported-features :commits [accepted refused]}
+            [status result] (http-file-request origin (make-session-token profile)
+                                               file-id :update-file-v2 params)
+            colors   (get-in (stored-file file-id) [:data :colors])
+            [media :as copies] (th/db-query :file-media-object {:file-id file-id})]
+        (t/is (= 200 status))
+        (t/is (= {:mode :reload} (:recovery result)))
+        (t/is (= [(:commit-id refused)] (get-in result [:rejected :commit-ids])))
+        (t/is (= :foreign-file-media (get-in result [:rejected :error :code])))
+        (t/is (= 1 (count copies)))
+        (t/is (= (:media-id source) (:media-id media)))
+        (t/is (= (:id media) (get-in colors [(:id color) :image :id])))
+        (t/is (nil? (get colors (:id hidden))))))))
+
 (t/deftest transit-v2-fallback-replays-relinked-media-without-touching-components
   (thi/reset-idmap!)
   (with-full-repair-flags
@@ -690,7 +758,10 @@
              repair-redo (:redo-changes fix)
              public-redo (blob/decode (:changes row))
              refs      (th/db-query :file-media-object {:file-id file-id})
-             linked-id (:id (first refs))]
+             linked-id (:id (first refs))
+             local-edit (assoc-in (stored-commit edit) [:redo-changes 0]
+                                  (set-attr page-id shape-b :fills
+                                            (image-fills (assoc image :id linked-id))))]
          (t/is (= 200 status get-status))
          (t/is (= {:revn n :vern 0 :saved-revn (inc n) :media-relinked true :recovery {:mode :none}
                    :written [{:id (:id row) :revn (inc n) :kind :edit}]
@@ -700,16 +771,16 @@
          (t/is (= session (:session-id row)))
          (t/is (= public-redo (flatten-payload payload)))
          (t/is (= {:commits [fix stored-edit relink]} payload))
-         (t/is (= (stored-commit edit) stored-edit))
+         (t/is (= local-edit stored-edit))
          (assert-system-commit fix row :derived/repair repair-redo)
          (assert-system-commit relink row :derived/media-relink (:redo-changes relink))
-         (t/is (= #{shape-b copy main} (into #{} (map :id) (:redo-changes relink))))
+         (t/is (= #{copy main} (into #{} (map :id) (:redo-changes relink))))
          (t/is (= (:data (fdata/realize-objects th/*system* recovered))
                   (cpc/process-changes (:data (fdata/realize-objects th/*system* broken)) public-redo)))
          (t/is (= 1 (count refs)))
          (th/run-task! :index-file-data-refs {:file-id file-id :file-data-id (:id row)})
          (let [indexed (th/db-get :file-data-refs {:file-id file-id :file-data-id (:id row)})]
-           (t/is (= #{(:id image) linked-id} (set (db/pgarray->vector (:media-ids indexed))))))
+           (t/is (= [linked-id] (db/pgarray->vector (:media-ids indexed)))))
          (t/is (not= (:id image) linked-id))
          (t/is (= (:id image) (fill-id broken copy) (fill-id broken main)))
          (t/is (= linked-id (fill-id recovered shape-b) (fill-id recovered copy) (fill-id recovered main)))
@@ -939,16 +1010,47 @@
                     :shape-id uuid/zero}]
                   (get-in result [:rejected :error :details]))))))))
 
-(t/deftest transit-v1-keeps-legacy-repair-order-when-relinking-media
+(t/deftest transit-v1-rejects-a-library-color-that-needs-a-local-image-copy
+  (with-http-router
+    (fn [origin]
+      (let [{:keys [profile file-id page-id shape-b]} (setup-file)
+            library  (th/create-file* 2 {:profile-id (:id profile)
+                                         :project-id (:default-project-id profile)
+                                         :is-shared true})
+            _        (th/link-file-to-library* {:file-id file-id :library-id (:id library)})
+            image    (create-image (:id library))
+            color    {:id (uuid/next)
+                      :name "Image color"
+                      :image (select-keys image [:id :width :height :mtype])}
+            n        (:revn (stored-file file-id))
+            accepted (uuid/next)
+            rejected (uuid/next)
+            params   {:session-id (uuid/next) :revn n :vern 0
+                      :features cfeat/supported-features
+                      :changes-with-metadata
+                      [{:commit-id accepted
+                        :changes [(set-attr page-id shape-b :name "Local edit")]}
+                       {:commit-id rejected
+                        :changes [{:type :add-color :color color}]}]}
+            [status result] (http-file-request origin (make-session-token profile)
+                                               file-id :update-file params)
+            stored   (stored-file file-id)]
+        (t/is (= 200 status))
+        (t/is (= [rejected] (get-in result [:rejected :commit-ids])))
+        (t/is (= :foreign-file-media (get-in result [:rejected :error :code])))
+        (t/is (= (inc n) (:revn stored)))
+        (t/is (= "Local edit" (get-in stored [:data :pages-index page-id :objects shape-b :name])))
+        (t/is (nil? (get-in stored [:data :colors (:id color)])))
+        (t/is (empty? (th/db-query :file-media-object {:file-id file-id})))))))
+
+(t/deftest transit-v1-keeps-legacy-repair-order-with-local-media
   (with-repair-flags
     (partial
      with-http-router
      (fn [origin]
        (let [{:keys [profile file-id page-id shape-b] :as ctx} (setup-file)
              token  (make-session-token profile)
-             source (th/create-file* 2 {:profile-id (:id profile)
-                                        :project-id (:default-project-id profile)})
-             image  (create-image (:id source))]
+             image  (create-image file-id)]
          (let [broken (break-frame ctx)
                n      (:revn broken)
                redo   [(set-attr page-id shape-b :fills (image-fills image))]
@@ -963,8 +1065,8 @@
            (t/is (= [files-update/repair-session-id (:session-id params)]
                     (mapv :session-id (:lagged result))))
            (t/is (= redo (blob/decode (:changes (peek rows)))))
-           (t/is (not= (:id image) (get-in (stored-file file-id)
-                                           [:data :pages-index page-id :objects shape-b :fills 0 :fill-image :id])))))))))
+           (t/is (= (:id image) (get-in (stored-file file-id)
+                                        [:data :pages-index page-id :objects shape-b :fills 0 :fill-image :id])))))))))
 
 (t/deftest repairs-preexisting-frame-not-found
   (with-repair-flags

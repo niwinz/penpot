@@ -21,6 +21,7 @@
    [app.features.fdata :as fdata]
    [app.features.file-changes :as fchanges]
    [app.features.file-lifecycle :as lifecycle]
+   [app.features.file-snapshot-media :as snapshot-media]
    [app.storage :as sto]
    [app.storage.impl :as-alias stimpl]
    [cuerdas.core :as str]))
@@ -541,12 +542,29 @@
                   {::db/return-keys false})
       (pos? (db/get-update-count res)))))
 
+(defn prepare-restore-media
+  "Check physical media availability before acquiring the restore locks.
+  The restore must reread and authorize the locked state before publishing."
+  [cfg file-id snapshot-id can-read-source?]
+  (try
+    {:plan (snapshot-media/prepare cfg file-id
+                                   #(:data (get-snapshot % file-id snapshot-id))
+                                   can-read-source?)}
+    (catch InterruptedException cause
+      (throw cause))
+    (catch Exception cause
+      ;; The unlocked probe must not change the restore's visibility or
+      ;; error precedence. Report its failure only after locking the file
+      ;; and snapshot and rechecking the destination write permission.
+      {:error cause})))
+
 (defn restore!
   "Restore a snapshot inside the caller's transaction. Reject damaged snapshots
   before publishing their data or references. With `:with-version-info`,
   return the new vern and the locked version's notification fields."
   [{:keys [::db/conn] :as cfg} file-id snapshot-id
-   & {:keys [operator expected-revn with-version-info] :or {operator false}}]
+   & {:keys [operator expected-revn with-version-info can-read-source? media-preflight]
+      :or {operator false}}]
   (let [lock-sql (str bfc/sql:get-minimal-file " FOR UPDATE OF f SKIP LOCKED")
         row      (db/exec-one! conn [lock-sql file-id])]
     (when-not row
@@ -577,11 +595,20 @@
           (sto/resolve cfg ::db/reuse-conn true)
 
           snapshot
-          (get-locked-snapshot cfg file-id snapshot-id :restore operator)]
+          (get-locked-snapshot cfg file-id snapshot-id :restore operator)
 
-      (fdata/validate-restore-fragments cfg file-id (:data snapshot))
+          fragments
+          (volatile! {})]
 
-      (let [;; If the snapshot has applied migrations stored, we reuse
+      (fdata/validate-restore-fragments cfg file-id (:data snapshot)
+                                        :on-fragment #(vswap! fragments assoc %1 %2))
+      (when-let [cause (:error media-preflight)]
+        (throw cause))
+      (let [data
+            (snapshot-media/restore cfg file-id (:data snapshot) @fragments
+                                    can-read-source? (:plan media-preflight))
+
+            ;; If the snapshot has applied migrations stored, we reuse
             ;; them, if not, we take a safest set of migrations as
             ;; starting point. This is because, at the time of
             ;; implementing snapshots, migrations were not taken into
@@ -609,7 +636,7 @@
             (-> file
                 (update :revn inc)
                 (assoc :migrations migrations)
-                (assoc :data (:data snapshot))
+                (assoc :data data)
                 (assoc :vern vern)
                 (assoc :version (:version snapshot))
                 (assoc :has-media-trimmed false)

@@ -694,12 +694,14 @@
                 :code :invalid-fragment-payload
                 :hint "snapshot fragment has no readable map"
                 :file-id file-id
-                :fragment-id id))))
+                :fragment-id id))
+    data))
 
 (defn validate-restore-fragments
   "Check that the snapshot pointers can be published without replacing them.
-  The caller holds the file lock in the restore transaction."
-  [{:keys [::db/conn] :as cfg} file-id data & {:keys [heartbeat]}]
+  The caller holds the file lock in the restore transaction.
+  `on-fragment` can consume each validated body while the locks are held."
+  [{:keys [::db/conn] :as cfg} file-id data & {:keys [heartbeat on-fragment]}]
   (let [entries (get-pointer-entries data)]
     (doseq [[path pointer] entries
             :let [owner (:file-id (meta pointer))]]
@@ -721,9 +723,10 @@
                                    (db/exec! conn [sql:get-restore-fragments file-id batch-id-array]))]
           (doseq [id batch]
             (when heartbeat (heartbeat))
-            (validate-restore-fragment cfg file-id id
-                                       (when (contains? locked id) (get rows id))
-                                       (get by-id id))))))))
+            (let [body (validate-restore-fragment cfg file-id id
+                                                  (when (contains? locked id) (get rows id))
+                                                  (get by-id id))]
+              (when on-fragment (on-fragment id body)))))))))
 
 (defn- wrap-fragment
   [data file-id identity]
