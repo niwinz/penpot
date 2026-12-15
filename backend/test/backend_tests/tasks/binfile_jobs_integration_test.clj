@@ -10,6 +10,7 @@
   (:require
    [app.binfile.common :as bfc]
    [app.binfile.jobs :as bfj]
+   [app.binfile.v1 :as v1]
    [app.binfile.v3 :as v3]
    [app.common.uuid :as uuid]
    [app.config :as cf]
@@ -53,22 +54,22 @@
 
 (defn- upload-chunked!
   "Upload the fixture as a single chunk and return the session id."
-  [profile]
-  (let [source     (-> fixture io/resource jio/file)
-        session-id (-> (th/command! {::th/type       :create-upload-session
-                                     ::rpc/profile-id (:id profile)
-                                     :total-chunks  1})
-                       :result :session-id)
-        out        (th/multipart-command! {::th/type        :upload-chunk
-                                           ::rpc/profile-id (:id profile)
-                                           :session-id    session-id
-                                           :index         0
-                                           :content       {:filename "package.penpot"
-                                                           :path     (th/tempfile fixture)
-                                                           :mtype    "application/zip"
-                                                           :size     (.length source)}})]
-    (t/is (nil? (:error out)))
-    session-id))
+  ([profile] (upload-chunked! profile (th/tempfile fixture)))
+  ([profile source]
+   (let [session-id (-> (th/command! {::th/type       :create-upload-session
+                                      ::rpc/profile-id (:id profile)
+                                      :total-chunks  1})
+                        :result :session-id)
+         out        (th/multipart-command! {::th/type        :upload-chunk
+                                            ::rpc/profile-id (:id profile)
+                                            :session-id    session-id
+                                            :index         0
+                                            :content       {:filename "package.penpot"
+                                                            :path     source
+                                                            :mtype    "application/zip"
+                                                            :size     (fs/size source)}})]
+     (t/is (nil? (:error out)))
+     session-id)))
 
 (defn- runner-cfg
   [queue]
@@ -119,6 +120,67 @@
                 :params         {:project-id project-id
                                  :name       "imported"}
                 :upload-id      (upload-chunked! profile)}))
+
+(defn- create-import-with-upload
+  [profile project-id upload-id params]
+  (let [out (th/command! {::th/type       :create-import-binfile-job
+                          ::rpc/profile-id (:id profile)
+                          :params         (assoc params :project-id project-id :name "imported")
+                          :upload-id      upload-id})]
+    (t/is (th/success? out))
+    (get-in out [:result :id])))
+
+(t/deftest disabled-declared-v1-job-retires-its-unused-upload
+  (let [profile (th/create-profile* 1)
+        project (:default-project-id profile)
+        upload  (upload-chunked! profile)
+        job-id  (binding [cf/flags (conj cf/flags :binfile-v1-import)]
+                  (create-import-with-upload profile project upload {:version 1}))]
+    (binding [cf/flags (disj cf/flags :binfile-v1-import)]
+      (run-one (runner-cfg "binfile")))
+    (let [job (job-row job-id)]
+      (t/is (= "failed" (:status job)))
+      (t/is (= :binfile-v1-disabled (get-in job [:error :code]))))
+    ;; A consumed session would still have a row and chunk mappings for GC.
+    (t/is (nil? (th/db-get :upload-session {:id upload} {::db/remove-deleted false})))
+    (t/is (empty? (th/db-query :upload-session-chunk {:session-id upload})))
+    (t/is (empty? (project-files project)))))
+
+(t/deftest disabled-declared-v1-job-does-not-retire-a-shared-upload
+  (let [profile (th/create-profile* 1)
+        project (:default-project-id profile)
+        other   (th/create-project* 1 {:profile-id (:id profile) :team-id (:default-team-id profile)})
+        upload  (upload-chunked! profile)
+        job-id  (create-import-with-upload profile project upload {:version 1})
+        other-id (create-import-with-upload profile (:id other) upload {:version 3})]
+    (th/db-exec! ["UPDATE job SET scheduled_at = now() - interval '1 minute' WHERE id = ?" job-id])
+    (binding [cf/flags (disj cf/flags :binfile-v1-import)]
+      (run-one (runner-cfg "binfile"))
+      (t/is (= :binfile-v1-disabled (get-in (job-row job-id) [:error :code])))
+      (t/is (some? (th/db-get :upload-session {:id upload})))
+      (run-one (runner-cfg "binfile")))
+    (t/is (= "completed" (:status (job-row other-id))))
+    (t/is (empty? (project-files project)))))
+
+(t/deftest disabled-detected-v1-job-keeps-the-consumed-upload-lifecycle
+  (let [profile (th/create-profile* 1)
+        project (:default-project-id profile)
+        source  (tmp/tempfile* :suffix ".penpot")
+        upload  (try
+                  (binding [v1/*position* (atom 0)]
+                    (with-open [out (io/output-stream source)]
+                      (v1/write-header! out :v1)))
+                  (upload-chunked! profile source)
+                  (finally (fs/delete source)))
+        job-id  (create-import-with-upload profile project upload {})]
+    (binding [cf/flags (disj cf/flags :binfile-v1-import)]
+      (run-one (runner-cfg "binfile")))
+    (let [job (job-row job-id)]
+      (t/is (= "failed" (:status job)))
+      (t/is (= :binfile-v1-disabled (get-in job [:error :code]))))
+    (t/is (some? (:deleted-at (th/db-get :upload-session {:id upload} {::db/remove-deleted false}))))
+    (t/is (empty? (project-files project)))
+    (t/is (empty? (seq (.list (jio/file tmp/default-tmp-dir)))))))
 
 (t/deftest export-job-keeps-the-request-public-uri-in-the-runner
   (let [profile (th/create-profile* 1)
@@ -171,6 +233,35 @@
         true
         (< (System/nanoTime) deadline) (recur)
         :else (throw (ex-info "Database operation did not block" {:pid pid}))))))
+
+(t/deftest export-job-fails-when-the-storage-probe-fails
+  (let [profile (th/create-profile* 1)
+        file-id (first (:file-ids (import-fixture! profile)))
+        storage (get-storage)
+        source  (jio/file (io/resource "backend_tests/test_files/sample.jpg"))
+        content (sto/wrap-with-hash (sto/content source) (sto/calculate-hash source))
+        object  (sto/put-object! storage {::sto/content content
+                                          :content-type "image/jpeg"
+                                          :bucket "file-object-thumbnail"})
+        row     (th/create-file-media-object* {:file-id file-id :is-local true
+                                               :media-id (:id object)})
+        out     (create-export-binfile-job profile #{file-id})
+        job-id  (get-in out [:result :id])
+        before  (count (th/db-exec! ["SELECT id FROM storage_object"]))]
+    (t/is (th/success? out))
+    (db/tx-run! th/*system*
+                (fn [cfg]
+                  (let [file (bfc/get-file cfg file-id :realize? true)]
+                    (bfc/update-file! cfg (assoc-in file [:data :media (:id row)] row)))))
+    (with-redefs [sto/get-object-by-hash (fn [& _] object)
+                  sto/readable-object? (fn [& _] (throw (java.io.IOException. "probe failed")))]
+      (run-one (runner-cfg "binfile")))
+    (let [row (job-row job-id)]
+      (t/is (= "failed" (:status row)))
+      (t/is (nil? (:resource-id row)))
+      (t/is (nil? (:result row)))
+      (t/is (= before (count (th/db-exec! ["SELECT id FROM storage_object"])))))
+    (t/is (empty? (seq (.list (jio/file tmp/default-tmp-dir)))))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; TESTS
@@ -438,10 +529,10 @@
         release (promise)
         read-bytes sto/get-object-bytes]
     (th/db-exec! ["UPDATE upload_session SET created_at = now() - interval '2 hours' WHERE id = ?" upload])
-    (with-redefs [sto/get-object-bytes (fn [storage object]
+    (with-redefs [sto/get-object-bytes (fn [storage object & args]
                                          (deliver entered true)
                                          (await-value release)
-                                         (read-bytes storage object))]
+                                         (apply read-bytes storage object args))]
       (let [assembly (future (db/tx-run! th/*system* media/assemble-chunks (:id profile) upload))]
         (try
           (await-value entered)
@@ -698,10 +789,10 @@
         persist   @#'import-binfile/persist-preparation
         events    (atom [])]
     (with-redefs-fn
-      {#'sto/get-object-bytes (fn [storage object]
+      {#'sto/get-object-bytes (fn [storage object & args]
                                 (deliver reading true)
                                 (await-value release)
-                                (get-bytes storage object))
+                                (apply get-bytes storage object args))
        #'jobs/get-locked-terminal-job (fn [cfg & args]
                                         (deliver pid (:pid (db/exec-one! cfg ["SELECT pg_backend_pid() AS pid"])))
                                         (apply lock cfg args))

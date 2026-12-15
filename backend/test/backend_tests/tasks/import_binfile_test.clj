@@ -26,6 +26,7 @@
    [backend-tests.helpers :as th]
    [clojure.java.io :as jio]
    [clojure.test :as t]
+   [datoteka.fs :as fs]
    [datoteka.io :as io]))
 
 (t/use-fixtures :once th/state-init)
@@ -229,12 +230,44 @@
         file-id  (first (:file-ids (import-fixture! profile)))
         staged   (stage-package! profile (export-to-v1! file-id))
         attempt  (start-import profile (:resource-id staged))
-        result   (run-import attempt {:project-id (:default-project-id profile)
-                                      :name       "imported-v1"
-                                      :version    1})]
+        result   (binding [cf/flags (conj cf/flags :binfile-v1-import)]
+                   (run-import attempt {:project-id (:default-project-id profile)
+                                        :name       "imported-v1"
+                                        :version    1}))]
 
     (t/is (= 1 (count (:file-ids result))))
     (t/is (= 1 (:version result)))))
+
+(t/deftest disabled-legacy-v1-import-releases-its-adopted-package
+  (let [profile     (th/create-profile* 1)
+        project-id  (:default-project-id profile)
+        file-id     (first (:file-ids (import-fixture! profile)))
+        path        (export-to-v1! file-id)
+        resource-id (try (:resource-id (stage-package! profile path))
+                         (finally (fs/delete path)))
+        params      {:project-id project-id :name "disabled" :version 1}
+        attempt     (start-import profile params resource-id)
+        error       (binding [cf/flags (disj cf/flags :binfile-v1-import)]
+                      (try (run-import attempt params)
+                           (catch Exception cause cause)))]
+    (t/is (= :binfile-v1-disabled (th/ex-code error)))
+    (t/is (some? (:deleted-at (input-row resource-id))))
+    (t/is (nil? (:resource-id (jobs/get-job th/*system* (:id attempt)))))
+    (t/is (= [file-id] (mapv :id (project-files project-id))))
+    (t/is (empty? (temp-files)))))
+
+(t/deftest declared-v1-with-v3-bytes-does-not-bypass-the-header
+  (let [profile    (th/create-profile* 1)
+        project-id (:default-project-id profile)
+        staged     (stage-package! profile (fixture-path))
+        params     {:project-id project-id :name "wrong format" :version 1}
+        attempt    (start-import profile params (:resource-id staged))]
+    (binding [cf/flags (conj cf/flags :binfile-v1-import)]
+      (t/is (= :invalid-penpot-file
+               (try (run-import attempt params)
+                    (catch Exception cause (th/ex-code cause))))))
+    (t/is (empty? (project-files project-id)))
+    (t/is (some? (:deleted-at (input-row (:resource-id staged)))))))
 
 (t/deftest the-import-handler-revalidates-the-edit-permission
   (let [owner   (th/create-profile* 1)

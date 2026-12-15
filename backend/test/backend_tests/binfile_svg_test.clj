@@ -18,6 +18,7 @@
    [app.common.features :as cfeat]
    [app.common.types.shape :as cts]
    [app.common.uuid :as uuid]
+   [app.config :as cf]
    [app.db :as db]
    [app.rpc :as-alias rpc]
    [app.storage :as sto]
@@ -370,6 +371,11 @@
      (io/output-stream bundle))
     bundle))
 
+(defn- import-opt-in-v1
+  [cfg]
+  (binding [cf/flags (conj cf/flags :binfile-v1-import)]
+    (v1/import-files! cfg)))
+
 (defn- export-import-v1
   "Export `file` to v1, import it back and return the served bytes
   of its single media object."
@@ -379,7 +385,7 @@
                       (assoc ::bfc/project-id (:default-project-id profile))
                       (assoc ::bfc/profile-id (:id profile))
                       (assoc ::bfc/input (io/input-stream bundle))
-                      (v1/import-files!))
+                      (import-opt-in-v1))
           file-id (first (:file-ids result))]
       (t/is (= 1 (count (:file-ids result))))
       (let [rows    (th/db-query :file-media-object {:file-id file-id})
@@ -406,7 +412,7 @@
                            (assoc ::bfc/project-id (:default-project-id profile))
                            (assoc ::bfc/profile-id (:id profile))
                            (assoc ::bfc/input (io/input-stream bundle))
-                           (v1/import-files!))
+                           (import-opt-in-v1))
                        nil
                        (catch clojure.lang.ExceptionInfo e
                          (ex-data e)))]

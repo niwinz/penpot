@@ -184,29 +184,23 @@
                 [:import-binfile/global]]}
   [{:keys [::db/pool] :as cfg} {:keys [::rpc/profile-id project-id version upload-id] :as params}]
   (projects/check-edition-permissions! pool profile-id project-id)
-  (let [params  (if (some? upload-id)
-                  (let [file (db/tx-run! cfg media-cmd/assemble-chunks profile-id upload-id)]
-                    (assoc params :file file))
-                  params)
-
-        _       (media.v/check-upload-path (:file params))
-
-        version (or version
-                    (case (bfc/parse-file-format (-> params :file :path))
-                      :binfile-v1 1
-                      :binfile-v3 3))
-
-        manifest
-        (case (int version)
-          1 nil
-          3 (bf.v3/get-manifest cfg (-> params :file :path))
-          (throw (ex-info (str "Unsupported binfile version: " version)
-                          {:type :validation
-                           :code :unsupported-version
-                           :version version})))
-
-        params  (assoc params :version version)
-        event   (prepare-import-event params manifest)
-        params  (assoc params :profile-id profile-id)]
-
-    (sse/response (partial import-binfile-and-audit cfg params event))))
+  (bf.v1/check-import-enabled version)
+  (let [assembled (volatile! nil)]
+    (try
+      (let [file     (if upload-id
+                       (db/tx-run! cfg media-cmd/assemble-chunks profile-id upload-id
+                                   (constantly nil) #(vreset! assembled %))
+                       (:file params))
+            _        (media.v/check-upload-path file)
+            version  (or version (bf.v1/get-import-version (:path file)))
+            _        (bf.v1/check-import-enabled version)
+            manifest (when (= 3 version) (bf.v3/get-manifest cfg (:path file)))
+            params   (assoc params :file file :version version)
+            event    (prepare-import-event params manifest)
+            params   (assoc params :profile-id profile-id)]
+        (sse/response (partial import-binfile-and-audit cfg params event)))
+      (catch Throwable cause
+        ;; A setup failure never enters the stream's cleanup path.
+        (when (and @assembled (fs/exists? @assembled))
+          (fs/delete @assembled))
+        (throw cause)))))

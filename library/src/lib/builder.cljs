@@ -256,8 +256,9 @@
 
     :getMediaAsImage
     (fn [id]
-      (let [id (uuid/parse id)]
-        (when-let [fmedia (get-in @state [::fb/file-media id])]
+      (let [state @state
+            id    (uuid/parse id)]
+        (when-let [fmedia (fb/get-file-media state (::fb/current-file-id state) id)]
           (let [image {:id (get fmedia :id)
                        :width (get fmedia :width)
                        :height (get fmedia :height)

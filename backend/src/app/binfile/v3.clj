@@ -10,6 +10,7 @@
   (:require
    [app.binfile.cleaner :as bfl]
    [app.binfile.common :as bfc]
+   [app.binfile.media :as bfmedia]
    [app.binfile.migrations :as bfm]
    [app.common.data :as d]
    [app.common.data.macros :as dm]
@@ -53,6 +54,8 @@
    java.io.InputStream
    java.io.OutputStreamWriter
    java.lang.AutoCloseable
+   java.util.zip.CheckedInputStream
+   java.util.zip.CRC32
    java.util.zip.ZipEntry
    java.util.zip.ZipFile
    java.util.zip.ZipOutputStream))
@@ -86,13 +89,17 @@
       [:slug :string]
       [:used-by {:optional true} [:vector ::sm/uuid]]]]]])
 
-(def ^:private schema:storage-object
+(def ^:private schema:import-storage-object
   [:map {:title "StorageObject"}
    [:id ::sm/uuid]
    [:size ::sm/int]
    [:content-type bfc/schema:content-type]
-   [:bucket [::sm/one-of {:format :string} sto/valid-buckets]]
    [:hash {:optional true} :string]])
+
+(def ^:private schema:storage-object
+  ;; Preserve the bucket label in exports for compatibility. Imports ignore it.
+  (conj schema:import-storage-object
+        [:bucket [::sm/one-of {:format :string} sto/valid-buckets]]))
 
 (def ^:private schema:file-thumbnail
   [:map {:title "FileThumbnail"}
@@ -107,7 +114,8 @@
    ctf/schema:file
    [:map
     [:options {:optional true} ctf/schema:options]
-    [:tokens-source {:optional true} ::sm/uuid]]))
+    [:tokens-source {:optional true} ::sm/uuid]
+    [:media-catalog {:optional true} [:vector ::sm/uuid]]]))
 
 ;; --- HELPERS
 
@@ -189,7 +197,7 @@
   (sm/decoder ctpg/schema:plugin-data sm/json-transformer))
 
 (def decode-storage-object
-  (sm/decoder schema:storage-object sm/json-transformer))
+  (sm/decoder schema:import-storage-object sm/json-transformer))
 
 (def decode-file-thumbnail
   (sm/decoder schema:file-thumbnail sm/json-transformer))
@@ -230,7 +238,7 @@
   (sm/check-fn ctpg/schema:plugin-data))
 
 (def validate-storage-object
-  (sm/check-fn schema:storage-object))
+  (sm/check-fn schema:import-storage-object))
 
 (def validate-file-thumbnail
   (sm/check-fn schema:file-thumbnail))
@@ -304,32 +312,34 @@
         ids     (-> bfc/*state* deref :storage-objects not-empty)
         total   (count ids)]
     (doseq [[index id] (d/enumerate ids)]
-      (let [sobject (sto/get-object storage id)
-            smeta   (meta sobject)
-            ext     (cmedia/mtype->extension (:content-type smeta))
-            path    (str "objects/" id ".json")
-            params  (-> (meta sobject)
-                        (assoc :id (:id sobject))
-                        (assoc :size (:size sobject))
-                        (encode-storage-object))]
+      (let [{:keys [size metadata] :as object} (bfmedia/get-export-object storage id)
+            ext    (cmedia/mtype->extension (:content-type metadata))
+            path   (str "objects/" id ".json")
+            params (-> metadata
+                       (assoc :id id :size size)
+                       (encode-storage-object))]
 
         (write-entry! output path params)
 
         (tap-progress cfg {:section :storage-object :id id
                            :current (inc index) :total total})
 
-        (with-open [input (sto/get-object-data storage sobject)]
+        (with-open [input (bfmedia/open-export-object storage object)]
           (.putNextEntry ^ZipOutputStream output (ZipEntry. (str "objects/" id ext)))
-          (io/copy input output :size (:size sobject))
+          (when-not (= size (io/copy input output :size (inc size)))
+            (ex/raise :type :internal
+                      :code :storage-object-size-mismatch
+                      :hint "unable to read a complete export object"))
           (.closeEntry ^ZipOutputStream output))))))
 
 (defn- export-file
   [{:keys [::file-id ::output] :as cfg}]
   (let [file          (get-file cfg file-id)
-
-        media         (->> (bfc/get-file-media cfg file)
-                           (map (fn [media]
-                                  (dissoc media :file-id))))
+        progress      #(tap-progress cfg {:section :file :id file-id :name (:name file)})
+        _             (progress)
+        {:keys [file rows]} (bfmedia/prepare-storage-export cfg file progress)
+        storage       (sto/resolve cfg ::db/reuse-conn true)
+        media         (mapv #(dissoc % :file-id) rows)
 
         data          (:data file)
         typographies  (:typographies data)
@@ -342,9 +352,8 @@
         pages         (:pages data)
         pages-index   (:pages-index data)
 
-        thumbnails    (bfc/get-file-object-thumbnails cfg file-id)]
-
-    (tap-progress cfg {:section :file :id file-id :name (:name file)})
+        thumbnails    (->> (bfc/get-file-object-thumbnails cfg file-id)
+                           (bfc/resolve-storage-references storage :thumbnail))]
 
     (vswap! bfc/*state* update :files assoc file-id
             {:id file-id
@@ -356,7 +365,10 @@
                  (assoc :options (:options data))
 
                  (:tokens-source data)
-                 (assoc :tokens-source (:tokens-source data)))
+                 (assoc :tokens-source (:tokens-source data))
+
+                 (seq (:media data))
+                 (assoc :media-catalog (vec (sort (keys (:media data))))))
 
           file (-> file
                    (dissoc :data)
@@ -386,9 +398,6 @@
                 shape (assoc shape :page-id page-id)
                 shape (encode-shape shape)]
             (write-entry! output path shape)))))
-
-    (vswap! bfc/*state* bfc/collect-storage-objects media)
-    (vswap! bfc/*state* bfc/collect-storage-objects thumbnails)
 
     (doseq [[index {:keys [id] :as item}] (d/enumerate media)]
       (let [path    (str "files/" file-id "/media/" id ".json")
@@ -499,7 +508,9 @@
                                                 (mapv :file-id))}))))
                      (filterv some?))))))]
 
-    (vswap! bfc/*state* assoc :files (d/ordered-map))
+    (vswap! bfc/*state* assoc
+            :files (d/ordered-map)
+            :reserved-wire-ids (into (set file-ids) (map :id) external-libs))
 
     ;; Write all the exporting files
     (doseq [[index file-id] (d/enumerate file-ids)]
@@ -525,7 +536,7 @@
 
 (defn- read-zip-entries
   [^ZipFile input]
-  (into #{} (iterator-seq (.entries input))))
+  (vec (iterator-seq (.entries input))))
 
 (defn- get-zip-entry*
   [^ZipFile input ^String path]
@@ -635,11 +646,22 @@
   "Wraps a ZipFile and ZipEntry into a penpot storage compatible
   object and avoid creating temporal objects"
   [input entry & {:keys [max-size]}]
-  (let [stream-fn (fn []
-                    (cond-> (zip-entry-stream input entry)
-                      max-size (size-limiting-stream max-size :binfile-binary-entry-too-large (zip-entry-name entry))))
-        hash      (delay (->> (stream-fn)
-                              (sto.impl/calculate-hash)))]
+  (let [entry-name (zip-entry-name entry)
+        stream-fn  (fn [counter]
+                     (size-limiting-stream (zip-entry-stream input entry)
+                                           (or max-size Long/MAX_VALUE)
+                                           :binfile-binary-entry-too-large entry-name counter))
+        hash       (delay
+                     (let [counter (atom 0)
+                           crc     (CRC32.)
+                           stream  (CheckedInputStream. (stream-fn counter) crc)
+                           hash    (sto.impl/calculate-hash stream)]
+                       (when-not (and (= @counter (get-zip-entry-size entry))
+                                      (= (.getValue crc) (.getCrc ^ZipEntry entry)))
+                         (ex/raise :type :validation
+                                   :code :inconsistent-penpot-file
+                                   :hint "found corrupted storage object"))
+                       hash))]
     (reify
       sto.impl/IContentObject
       (get-size [_]
@@ -656,7 +678,7 @@
         (throw (UnsupportedOperationException. "not implemented")))
 
       (make-input-stream [_ _]
-        (stream-fn))
+        (stream-fn (atom 0)))
       (make-output-stream [_ _]
         (throw (UnsupportedOperationException. "not implemented"))))))
 
@@ -746,6 +768,15 @@
   entries per file (and per page) instead of rescanning the whole
   entry collection for every file and page."
   [entries]
+  (doseq [[name count] (frequencies (map zip-entry-name entries))
+          :when (> count 1)]
+    (when (or (= name "manifest.json")
+              (re-matches #"files/[^/]+\.json" name)
+              (re-matches #"objects/[^/]+\.[^/]+" name)
+              (seq (index-entry-name {} name nil)))
+      (ex/raise :type :validation
+                :code :inconsistent-penpot-file
+                :hint "the archive has duplicate entries")))
   (reduce (fn [index entry]
             (index-entry-name index (zip-entry-name entry) entry))
           {}
@@ -781,25 +812,34 @@
           (decode-plugin-data)
           (validate-plugin-data)))))
 
+(defn- read-decoded-entry
+  "Read, decode and validate a bundle entry."
+  [cfg entry decode validate]
+  (->> (read-entry cfg (::bfc/input cfg) entry)
+       (decode)
+       (validate)))
+
 (defn- read-file-media
-  [{:keys [::bfc/input ::entries-index] :as cfg} file-id]
-  (->> (get-in entries-index [:media (str file-id)])
-       (reduce (fn [result {:keys [id entry]}]
-                 (let [object (->> (read-entry cfg input entry)
-                                   (decode-media)
-                                   (validate-media))
-                       object (-> object
-                                  (assoc :file-id file-id)
-                                  (update :created-at default-now)
-                                  ;; FIXME: this is set default to true for
-                                  ;; setting a value, this prop is no longer
-                                  ;; relevant;
-                                  (assoc :is-local true))]
-                   (if (= id (:id object))
-                     (conj result object)
-                     result)))
-               [])
-       (not-empty)))
+  [{:keys [::entries-index] :as cfg} file-id]
+  (if (contains? (get-in @bfc/*state* [:input-cache file-id]) :media)
+    (get-in @bfc/*state* [:input-cache file-id :media])
+    (->> (get-in entries-index [:media (str file-id)])
+         (reduce (fn [result {:keys [id entry]}]
+                   (when (::pre-scan cfg)
+                     (tap-progress cfg {:section :manifest}))
+                   (let [object (read-decoded-entry cfg entry decode-media validate-media)
+                         object (-> object
+                                    (assoc :file-id file-id)
+                                    (update :created-at default-now)
+                                    ;; FIXME: this is set default to true for
+                                    ;; setting a value, this prop is no longer
+                                    ;; relevant;
+                                    (assoc :is-local true))]
+                     (if (= id (:id object))
+                       (conj result object)
+                       result)))
+                 [])
+         (not-empty))))
 
 (defn- read-file-colors
   [{:keys [::bfc/input ::entries-index] :as cfg} file-id]
@@ -934,20 +974,22 @@
                  (d/ordered-map)))))
 
 (defn- read-file-thumbnails
-  [{:keys [::bfc/input ::entries-index] :as cfg} file-id]
-  (->> (get-in entries-index [:thumbnails (str file-id)])
-       (reduce (fn [result {:keys [page-id frame-id tag entry]}]
-                 (let [object (->> (read-entry cfg input entry)
-                                   (decode-file-thumbnail)
-                                   (validate-file-thumbnail))]
+  [{:keys [::entries-index] :as cfg} file-id]
+  (if (contains? (get-in @bfc/*state* [:input-cache file-id]) :thumbnails)
+    (get-in @bfc/*state* [:input-cache file-id :thumbnails])
+    (->> (get-in entries-index [:thumbnails (str file-id)])
+         (reduce (fn [result {:keys [page-id frame-id tag entry]}]
+                   (when (::pre-scan cfg)
+                     (tap-progress cfg {:section :manifest}))
+                   (let [object (read-decoded-entry cfg entry decode-file-thumbnail validate-file-thumbnail)]
 
-                   (if (and (= frame-id (:frame-id object))
-                            (= page-id (:page-id object))
-                            (= tag (:tag object)))
-                     (conj result object)
-                     result)))
-               [])
-       (not-empty)))
+                     (if (and (= frame-id (:frame-id object))
+                              (= page-id (:page-id object))
+                              (= tag (:tag object)))
+                       (conj result object)
+                       result)))
+                 [])
+         (not-empty))))
 
 (defn- read-file-data
   [cfg file-id tokens-source]
@@ -971,6 +1013,26 @@
      :components components
      :plugin-data plugin-data}))
 
+(defn- read-storage-references
+  "Pre-scan the bundle references and return a map that associates every
+  storage object id with the set of buckets that its references require.
+  The bucket of an object is decided by the reference, so an object shared
+  by references of different buckets is stored once per bucket."
+  [{:keys [::manifest] :as cfg}]
+  ;; Keep accepted metadata for the import: duplicate manifest file IDs must
+  ;; reuse it rather than read and charge the same entries again.
+  (reduce (fn [references file-id]
+            (let [cfg        (assoc cfg ::pre-scan true)
+                  media      (read-file-media cfg file-id)
+                  thumbnails (read-file-thumbnails cfg file-id)]
+              (vswap! bfc/*state* assoc-in [:input-cache file-id]
+                      {:media media :thumbnails thumbnails})
+              (-> references
+                  (bfc/collect-storage-references :media media)
+                  (bfc/collect-storage-references :thumbnail thumbnails))))
+          {}
+          (distinct (map :id (:files manifest)))))
+
 (defn- import-file
   [{:keys [::db/conn ::bfc/project-id ::manifest] :as cfg}
    {file-id :id file-name :name}
@@ -978,7 +1040,6 @@
   (let [cfg        (with-outer-counter cfg :files position)
         file-id'   (bfc/lookup-index file-id)
         file       (read-file cfg file-id)
-        media      (read-file-media cfg file-id)
         thumbnails (read-file-thumbnails cfg file-id)]
 
     (l/dbg :hint "processing file"
@@ -990,30 +1051,8 @@
 
     (tap-progress cfg {:section :file :file-id file-id})
 
-    (vswap! bfc/*state* update :index bfc/update-index media :id)
-
-    (doseq [[index item] (d/enumerate media)]
-      (let [params (-> item
-                       (update :id bfc/lookup-index)
-                       (assoc :file-id file-id')
-                       (d/update-when :media-id bfc/lookup-index)
-                       (d/update-when :thumbnail-id bfc/lookup-index))]
-
-        (tap-progress cfg {:section :media :id (:id params) :file-id file-id
-                           :current (inc index) :total (count media)})
-
-        (l/dbg :hint "inserting media object"
-               :file-id (str file-id')
-               :id (str (:id params))
-               :media-id (str (:media-id params))
-               :thumbnail-id (str (:thumbnail-id params))
-               :old-id (str (:id item))
-               ::l/sync? true)
-
-        (db/insert! conn :file-media-object params)))
-
     (doseq [[index item] (d/enumerate thumbnails)]
-      (let [media-id  (bfc/lookup-index (:media-id item))
+      (let [media-id  (:media-id (bfc/resolve-storage-row item :thumbnail))
             object-id (-> (assoc item :file-id file-id')
                           (cth/fmt-object-id))
             params    {:file-id file-id'
@@ -1038,7 +1077,10 @@
                    (cond-> (:options file)
                      (assoc :options (:options file)))
                    (cond-> (:tokens-source file)
-                     (assoc :tokens-source (bfc/lookup-index (:tokens-source file)))))
+                     (assoc :tokens-source (bfc/lookup-index (:tokens-source file))))
+                   (cond-> (seq (:media-catalog file))
+                     (assoc :media (into {} (map (fn [id] [id {:id id}]))
+                                         (:media-catalog file)))))
 
           file (-> (select-keys file bfc/file-attrs)
                    (assoc :id file-id')
@@ -1050,8 +1092,15 @@
                                       :referer (or (get manifest :referer) (get manifest :refer))}))
                    (dissoc :options)
                    (dissoc :tokens-source))
-          file  (bfc/process-file cfg file)
-          file  (ctf/check-file file)]
+          file (bfc/process-file cfg file :media-local true)
+          {:keys [file rows]}
+          (bfmedia/prepare-import cfg (:import-media-index @bfc/*state*) file-id file)
+          file (ctf/check-file file)]
+
+      (doseq [[index row] (d/enumerate rows)]
+        (tap-progress cfg {:section :media :id (:id row) :file-id file-id
+                           :current (inc index) :total (count rows)})
+        (db/insert! conn :file-media-object row))
 
       (bfm/register-pending-migrations! cfg file)
       (bfc/save-file! cfg file)
@@ -1117,75 +1166,83 @@
   ;; we will lose all registry of the pending to reconcile blobs
   ;; what the storage subsystem registers in other parallel
   ;; transaction
-  (let [storage (sto/resolve cfg)
-        entries (:objects entries-index)
-        total   (count entries)]
+  (let [storage    (sto/resolve cfg)
+        references (read-storage-references cfg)
+        entries    (filterv #(contains? references (:id %)) (:objects entries-index))
+        total      (count entries)]
 
-    (doseq [[index {:keys [id entry]}] (d/enumerate entries)]
+    (doseq [[index {:keys [id entry]}] (d/enumerate entries)
+            :let [buckets (get references id)]]
+      ;; Only the objects that some reference uses are persisted, and the
+      ;; bucket of each of them is decided by the reference: an object
+      ;; shared by references of different buckets is stored once per
+      ;; bucket.
       (tap-progress cfg {:section :storage-objects
                          :current (inc index) :total total})
       (let [object  (-> (read-entry cfg input entry)
                         (decode-storage-object)
+                        (dissoc :bucket)
                         (d/update-when :content-type bfc/normalize-content-type)
-                        (update :bucket d/nilv sto/default-bucket)
                         (validate-storage-object))
 
             ext     (cmedia/mtype->extension (:content-type object))
             path    (str "objects/" id ext)
-            content (zip-entry-storage-content input
-                                               (get-zip-entry input path)
-                                               :max-size (::max-binary-entry-size cfg))]
+            entry   (if (contains? buckets (:thumbnail bfc/storage-bucket-by-kind))
+                      (get-zip-entry input path)
+                      (get-zip-entry* input path))]
 
-        (when (not= (:size object) (sto/get-size content))
+        (when-not (= id (:id object))
           (ex/raise :type :validation
                     :code :inconsistent-penpot-file
-                    :hint "found corrupted storage object: size does not match"
-                    :path path
-                    :expected-size (:size object)
-                    :found-size (sto/get-size content)))
+                    :hint "storage object ID does not match its archive entry"))
 
-        (let [max (::max-binary-entry-size cfg)]
-          (when (> (sto/get-size content) max)
-            (ex/raise :type :validation
-                      :code :binfile-binary-entry-too-large
-                      :hint (str "storage object exceeds maximum size: " (sto/get-size content))
-                      :path path
-                      :max max
-                      :found (sto/get-size content))))
+        ;; A missing image can be replaced, but a present binary still has to
+        ;; satisfy every integrity and size check before we can adopt its bytes.
+        (when entry
+          (let [max     (::max-binary-entry-size cfg)
+                content (zip-entry-storage-content input entry :max-size max)
+                size    (sto/get-size content)]
+            (when (> size max)
+              (ex/raise :type :validation
+                        :code :binfile-binary-entry-too-large
+                        :hint (str "storage object exceeds maximum size: " size)
+                        :path path
+                        :max max
+                        :found size))
 
-        (when-let [hash (get object :hash)]
-          (when (not= hash (sto/get-hash content))
-            (ex/raise :type :validation
-                      :code :inconsistent-penpot-file
-                      :hint "found corrupted storage object: hash does not match"
-                      :path path
-                      :expected-hash (:hash object)
-                      :found-hash (sto/get-hash content))))
+            (when (not= (:size object) size)
+              (ex/raise :type :validation
+                        :code :inconsistent-penpot-file
+                        :hint "found corrupted storage object: size does not match"
+                        :path path
+                        :expected-size (:size object)
+                        :found-size size))
 
-        (let [clean   (when (bfc/svg-object? object)
-                        (let [limit (::max-binary-entry-size cfg)
-                              raw   (with-open [istream (cond-> (zip-entry-stream input (get-zip-entry input path))
-                                                          limit (size-limiting-stream limit :binfile-binary-entry-too-large path))]
-                                      (io/read istream))]
-                          (bfc/sanitize-imported-svg object raw)))
-              content (if-let [{:keys [bytes hash]} clean]
-                        (-> (sto/content bytes)
-                            (sto/wrap-with-hash hash))
-                        content)
-              params  (-> object
-                          (dissoc :id :size)
-                          (assoc ::sto/content content)
-                          (assoc ::sto/deduplicate? true)
-                          (assoc ::sto/touched-at timestamp))
-              sobject (sto/put-object! storage params)]
+            ;; Reading the hash also verifies the actual byte count and CRC.
+            (let [hash (sto/get-hash content)]
+              (when (and (:hash object) (not= (:hash object) hash))
+                (ex/raise :type :validation
+                          :code :inconsistent-penpot-file
+                          :hint "found corrupted storage object: hash does not match"
+                          :path path
+                          :expected-hash (:hash object)
+                          :found-hash hash)))
 
-          (l/dbg :hint "persisted storage object"
-                 :id (str (:id sobject))
-                 :prev-id (str id)
-                 :bucket (:bucket params)
-                 ::l/sync? true)
-
-          (vswap! bfc/*state* update :index assoc id (:id sobject)))))))
+            (let [content (if (bfc/svg-object? object)
+                            (with-open [istream (io/input-stream content)]
+                              (let [{:keys [bytes hash]} (bfc/sanitize-imported-svg object (io/read istream))]
+                                (-> (sto/content bytes)
+                                    (sto/wrap-with-hash hash))))
+                            content)]
+              (doseq [bucket buckets]
+                (let [params  (-> object
+                                  (dissoc :id :size)
+                                  (assoc :bucket bucket)
+                                  (assoc ::sto/content content)
+                                  (assoc ::sto/deduplicate? true)
+                                  (assoc ::sto/touched-at timestamp))
+                      sobject (sto/put-object! storage params)]
+                  (vswap! bfc/*state* bfc/assoc-storage-id id bucket (:id sobject)))))))))))
 
 (defn- add-to-file
   "Add a resolved library entry to a file in the file-grouped resolution.
@@ -1301,6 +1358,7 @@
   (vswap! bfc/*state* update :index bfc/update-index (:files manifest) :id)
 
   (import-storage-objects cfg)
+  (vswap! bfc/*state* #(assoc % :import-media-index (bfmedia/index-import-rows (:input-cache %))))
 
   ;; Pre-resolve external libraries and add their id mappings to the index
   ;; BEFORE importing files. This allows relink-refs (inside process-file)
@@ -1349,8 +1407,6 @@
   ;; shared job-wide budget, so many entries each under the per-entry cap
   ;; cannot sum to an unreasonable total.
   (let [cfg      (setup-limits cfg)
-        manifest (-> (read-manifest cfg input)
-                     (validate-manifest))
         entries  (read-zip-entries input)
 
         max      (::max-zip-entries cfg)
@@ -1361,8 +1417,11 @@
                              :max max
                              :found (count entries)))
 
+        index    (index-entries entries)
+        manifest (-> (read-manifest cfg input)
+                     (validate-manifest))
         cfg      (-> cfg
-                     (assoc ::entries-index (index-entries entries))
+                     (assoc ::entries-index index)
                      (assoc ::manifest manifest)
                      (assoc ::bfc/timestamp timestamp))]
 
@@ -1424,11 +1483,12 @@
   (let [id (uuid/next)
         tp (ct/tpoint)
         ab (volatile! false)
-        cs (volatile! nil)]
+        cs (volatile! nil)
+        state (volatile! (bfc/initial-state))]
 
     (try
       (l/info :hint "start exportation" :export-id (str id))
-      (binding [bfc/*state* (volatile! (bfc/initial-state))]
+      (binding [bfc/*state* state]
         (with-open [^AutoCloseable output (io/output-stream output)]
           (with-open [^AutoCloseable output (ZipOutputStream. output)]
             (db/tx-run! (db/own-transaction cfg)
@@ -1468,6 +1528,8 @@
         (throw cause))
 
       (finally
+        (binding [bfc/*state* state]
+          (bfmedia/cleanup-export))
         (l/info :hint "exportation finished" :export-id (str id)
                 :elapsed (str (inst-ms (tp)) "ms")
                 :aborted @ab

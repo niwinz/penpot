@@ -30,6 +30,48 @@
         shape  {:type :rect :metadata {:id source}}]
     (t/is (= shape (cfh/relink-refs shape #(if (= source %) target %))))))
 
+(t/deftest relink-file-refs-does-not-use-the-file-index-for-images
+  (let [source (uuid/next)
+        target (uuid/next)
+        page   (uuid/next)
+        obj    (uuid/next)
+        shape  {:type :image
+                :component-file source
+                :metadata {:id source}
+                :fills [{:fill-color-ref-file source :fill-image {:id source}}]
+                :strokes [{:stroke-color-ref-file source :stroke-image {:id source}}]
+                :plugin-data {:example {:component-file source :file-id source}}}
+        result (-> {:pages-index {page {:objects {obj shape}}}}
+                   (cfh/relink-file-refs #(if (= source %) target %))
+                   (get-in [:pages-index page :objects obj]))]
+    (t/is (= (-> shape
+                 (assoc :component-file target)
+                 (assoc-in [:fills 0 :fill-color-ref-file] target)
+                 (assoc-in [:strokes 0 :stroke-color-ref-file] target))
+             result))))
+
+(t/deftest relink-file-refs-preserves-text-and-effect-library-links
+  (let [source (uuid/next)
+        target (uuid/next)
+        comp   (uuid/next)
+        obj    (uuid/next)
+        shape  {:type :text
+                :content {:children [{:typography-ref-file source
+                                      :fills [{:fills [{:fill-color-ref-file source}]}]}]}
+                :position-data [{:typography-ref-file source}]
+                :grids [{:params {:color {:file-id source}}}]
+                :shadow [{:color {:ref-file source}}]}
+        result (-> {:components {comp {:objects {obj shape}}}}
+                   (cfh/relink-file-refs #(if (= source %) target %))
+                   (get-in [:components comp :objects obj]))]
+    (t/is (= (-> shape
+                 (assoc-in [:content :children 0 :typography-ref-file] target)
+                 (assoc-in [:content :children 0 :fills 0 :fills 0 :fill-color-ref-file] target)
+                 (assoc-in [:position-data 0 :typography-ref-file] target)
+                 (assoc-in [:grids 0 :params :color :file-id] target)
+                 (assoc-in [:shadow 0 :color :ref-file] target))
+             result))))
+
 (t/deftest test-generate-unique-name
   (t/testing "Test unique name generation"
     (let [suffix-fn #(str "-copy-" %)]

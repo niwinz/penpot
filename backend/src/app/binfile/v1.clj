@@ -9,11 +9,13 @@
   (:refer-clojure :exclude [assert])
   (:require
    [app.binfile.common :as bfc]
+   [app.binfile.media :as bfmedia]
    [app.binfile.migrations :as bfm]
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.exceptions :as ex]
    [app.common.features :as cfeat]
+   [app.common.files.media-refs :as mrefs]
    [app.common.fressian :as fres]
    [app.common.logging :as l]
    [app.common.spec :as us]
@@ -22,12 +24,14 @@
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
+   [app.features.fdata :as fdata]
    [app.features.library-purge :as libraries]
    [app.loggers.audit :as-alias audit]
    [app.loggers.webhooks :as-alias webhooks]
    [app.rpc :as-alias rpc]
    [app.rpc.commands.teams :as teams]
    [app.rpc.doc :as-alias doc]
+   [app.rpc.permissions :as perms]
    [app.storage :as sto]
    [app.storage.tmp :as tmp]
    [app.tasks.file-gc]
@@ -37,6 +41,7 @@
    [clojure.set :as set]
    [clojure.spec.alpha :as s]
    [cuerdas.core :as str]
+   [datoteka.fs :as fs]
    [datoteka.io :as io]
    [promesa.util :as pu]
    [yetti.adapter :as yt])
@@ -46,6 +51,7 @@
    com.github.luben.zstd.ZstdOutputStream
    java.io.DataInputStream
    java.io.DataOutputStream
+   java.io.EOFException
    java.io.InputStream
    java.io.OutputStream))
 
@@ -180,7 +186,8 @@
                   :code :max-file-size-reached
                   :hint (dm/str "unable to import object with size " size " bytes")))
       (let [buff (byte-array size)]
-        (read-bytes! input buff)
+        (when-not (= size (read-bytes! input buff))
+          (throw (EOFException.)))
         (fres/decode buff)))))
 
 (defn write-label!
@@ -246,9 +253,9 @@
   [^DataInputStream input]
   (l/trace :fn "read-stream!" :position @*position* ::l/sync? true)
   (let [m (read-byte! input)
-        s (read-long! input)
-        p (tmp/tempfile :prefix "penpot.binfile.")]
+        s (read-long! input)]
     (assert-mark m :stream)
+    (assert (not (neg? s)) "invalid storage object size")
 
     (when (> s bfc/default-max-binary-entry-size)
       (ex/raise :type :validation
@@ -256,12 +263,19 @@
                 :hint (str/ffmt "unable to import storage object with size % bytes" s)))
 
     (if (> s bfc/temp-file-threshold)
-      (with-open [^OutputStream output (io/output-stream p)]
-        (let [readed (io/copy input output :offset 0 :size s)]
-          (l/trace :fn "read-stream*!" :expected s :readed readed :position @*position* ::l/sync? true)
-          (swap! *position* + readed)
-          [s p]))
-      [s (io/read input :size s)])))
+      (let [path (tmp/tempfile* :prefix "penpot.binfile.")]
+        (try
+          (with-open [^OutputStream output (io/output-stream path)]
+            (when-not (= s (copy-stream! output input s))
+              (throw (EOFException.))))
+          [s path]
+          (catch Throwable cause
+            (fs/delete path)
+            (throw cause))))
+      (let [buffer (byte-array s)]
+        (when-not (= s (read-bytes! input buffer))
+          (throw (EOFException.)))
+        [s buffer]))))
 
 (defmacro assert-read-label!
   [input expected-label]
@@ -270,7 +284,7 @@
      (when (not= readed# expected#)
        (ex/raise :type :validation
                  :code :unexpected-label
-                 :hint (format "unexpected label found: %s, expected: %s" readed# expected#)))))
+                 :hint "unexpected penpot file section"))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; API
@@ -304,30 +318,38 @@
 (defmulti write-section ::section)
 
 (defn write-export!
-  [{:keys [::bfc/include-libraries ::bfc/embed-assets] :as cfg}]
+  [{:keys [::bfc/include-libraries ::bfc/embed-assets ::bfc/file-ids ::bfc/profile-id] :as cfg}]
   (when (and include-libraries embed-assets)
     (ex/raise :type :validation
               :code :incompatible-options
               :hint "the `include-libraries` and `embed-assets` are mutually exclusive options"))
 
-  (write-export cfg))
+  (when (contains? cfg ::bfc/profile-id)
+    (doseq [file-id file-ids]
+      (when-not (and (uuid? profile-id)
+                     (:can-read (perms/get-file-read-permissions cfg profile-id file-id)))
+        (ex/raise :type :not-found :code :object-not-found :hint "not found"))))
+
+  (write-export (assoc cfg ::bfc/export-read-only true)))
 
 (defmethod write-export :default
   [{:keys [::output] :as options}]
   (write-header! output :v1)
-  (pu/with-open [output (zstd-output-stream output :level 12)
-                 output (io/data-output-stream output)]
-    (binding [bfc/*state* (volatile! {})]
-      (run! (fn [section]
-              (l/dbg :hint "write section" :section section ::l/sync? true)
-              (write-label! output section)
-              (let [options (-> options
-                                (assoc ::output output)
-                                (assoc ::section section))]
-                (binding [bfc/*options* options]
-                  (write-section options))))
-
-            [:v1/metadata :v1/files :v1/rels :v1/sobjects]))))
+  (binding [bfc/*state* (volatile! (bfc/initial-state))]
+    (try
+      (pu/with-open [output (zstd-output-stream output :level 12)
+                     output (io/data-output-stream output)]
+        (run! (fn [section]
+                (l/dbg :hint "write section" :section section ::l/sync? true)
+                (write-label! output section)
+                (let [options (-> options
+                                  (assoc ::output output)
+                                  (assoc ::section section))]
+                  (binding [bfc/*options* options]
+                    (write-section options))))
+              [:v1/metadata :v1/files :v1/rels :v1/sobjects]))
+      (finally
+        (bfmedia/cleanup-export)))))
 
 (defmethod write-section :v1/metadata
   [{:keys [::output ::bfc/file-ids ::bfc/include-libraries] :as cfg}]
@@ -338,7 +360,8 @@
           file-ids (into (vec (sort file-ids))
                          (sort (into #{} (map :library-file-id) (:relations graph))))]
       (write-obj! output {:version cf/version :files file-ids})
-      (vswap! bfc/*state* assoc :files file-ids :relations (:relations graph)))
+      (vswap! bfc/*state* assoc :files file-ids :relations (:relations graph)
+              :reserved-wire-ids (set file-ids)))
     (ex/raise :type :not-found
               :code :files-not-found
               :hint "unable to retrieve files for export")))
@@ -346,16 +369,16 @@
 (defmethod write-section :v1/files
   [{:keys [::output ::bfc/file-ids ::bfc/embed-assets ::bfc/include-libraries] :as cfg}]
 
-  ;; Initialize SIDS with empty vector
-  (vswap! bfc/*state* assoc :sids [])
-
   (doseq [file-id (-> bfc/*state* deref :files)]
     (let [detach?    (and (not embed-assets) (not include-libraries))
+          storage   (sto/resolve cfg ::db/reuse-conn true)
           thumbnails (->> (bfc/get-file-object-thumbnails cfg file-id)
-                          (mapv #(dissoc % :file-id)))
+                          (mapv #(dissoc % :file-id))
+                          (bfc/resolve-storage-references storage :thumbnail))
 
           file       (cond-> (bfc/get-file cfg file-id :realize? true
                                            :include-deleted? (not (contains? file-ids file-id))
+                                           :read-only? true
                                            :lock-for-update? true)
                        detach?
                        (-> (ctf/detach-external-references file-id)
@@ -367,17 +390,17 @@
                        :always
                        (assoc :thumbnails thumbnails))
 
-          media      (bfc/get-file-media cfg file)]
+          {:keys [file rows]} (bfmedia/prepare-storage-export cfg file)]
 
       (l/dbg :hint "write penpot file"
              :id (str file-id)
              :name (:name file)
              :thumbnails (count thumbnails)
              :features (:features file)
-             :media (count media)
+             :media (count rows)
              ::l/sync? true)
 
-      (doseq [item media]
+      (doseq [item rows]
         (l/dbg :hint "write penpot file media object"
                :id (:id item) ::l/sync? true))
 
@@ -387,10 +410,7 @@
 
       (doto output
         (write-obj! file)
-        (write-obj! media))
-
-      (vswap! bfc/*state* update :sids into bfc/xf-map-media-id media)
-      (vswap! bfc/*state* update :sids into bfc/xf-map-media-id thumbnails))))
+        (write-obj! (vec rows))))))
 
 (defmethod write-section :v1/rels
   [{:keys [::output ::bfc/include-libraries] :as cfg}]
@@ -401,7 +421,7 @@
 
 (defmethod write-section :v1/sobjects
   [{:keys [::output] :as cfg}]
-  (let [sids    (-> bfc/*state* deref :sids)
+  (let [sids    (vec (sort (:storage-objects @bfc/*state*)))
         storage (sto/resolve cfg ::db/reuse-conn true)]
 
     (l/dbg :hint "found sobjects"
@@ -412,14 +432,14 @@
     (write-obj! output sids)
 
     (doseq [id sids]
-      (let [{:keys [size] :as obj} (sto/get-object storage id)]
+      (let [{:keys [size metadata] :as object} (bfmedia/get-export-object storage id)]
         (l/dbg :hint "write sobject" :id (str id) ::l/sync? true)
 
         (doto output
           (write-uuid! id)
-          (write-obj! (meta obj)))
+          (write-obj! metadata))
 
-        (pu/with-open [stream (sto/get-object-data storage obj)]
+        (pu/with-open [stream (bfmedia/open-export-object storage object)]
           (let [written (write-stream! output stream size)]
             (when (not= written size)
               (ex/raise :type :validation
@@ -428,8 +448,8 @@
 
 ;; --- EXPORT READER
 
-(defmulti read-import ::version)
-(defmulti read-section ::section)
+(defmulti ^:private read-import ::version)
+(defmulti ^:private read-section ::section)
 
 (s/def ::bfc/profile-id ::us/uuid)
 (s/def ::bfc/project-id ::us/uuid)
@@ -439,6 +459,41 @@
 (s/def ::read-import-options
   (s/keys :req [::db/pool ::sto/storage ::bfc/project-id ::bfc/profile-id ::bfc/input]
           :opt [::ignore-index-errors?]))
+
+(defn check-import-enabled
+  "Reject a requested or verified v1 import when the instance has not opted in."
+  [version]
+  (when (and (= 1 version) (not (contains? cf/flags :binfile-v1-import)))
+    (ex/raise :type :validation
+              :code :binfile-v1-disabled
+              :hint "legacy Penpot file imports are disabled; use a v3 Penpot file"
+              ::wrk/non-retryable true)))
+
+(defn- get-supported-header
+  [input]
+  (let [version (try
+                  (read-header! input)
+                  (catch EOFException cause
+                    (ex/raise :type :validation
+                              :code :invalid-penpot-file
+                              :hint "invalid penpot file"
+                              :cause cause)))]
+    (when-not (= :v1 version)
+      (ex/raise :type :validation
+                :code :unsupported-version
+                :hint "unsupported binfile version"
+                ::wrk/non-retryable true))
+    version))
+
+(defn get-import-version
+  "Detect a file-backed package, validating the header before reporting v1."
+  [path]
+  (case (bfc/parse-file-format path)
+    :binfile-v3 3
+    :binfile-v1 (binding [*position* (atom 0)]
+                  (with-open [^InputStream input (io/input-stream path)]
+                    (get-supported-header input)
+                    1))))
 
 (defn read-import!
   "Do the importation of the specified resource in penpot custom binary
@@ -453,8 +508,99 @@
    "expected valid instant"
    (ct/inst? timestamp))
 
-  (let [version (read-header! input)]
-    (read-import (assoc options ::version version ::bfc/timestamp timestamp))))
+  (binding [*position* (atom 0)]
+    (let [version (get-supported-header input)]
+      (check-import-enabled 1)
+      (try
+        (read-import (assoc options ::version version ::bfc/timestamp timestamp))
+        (catch Exception cause
+          (if (or (instance? EOFException cause) (instance? ZstdIOException cause))
+            (ex/raise :type :validation
+                      :code :invalid-penpot-file
+                      :hint "invalid penpot file: truncated or damaged content"
+                      :cause cause)
+            (throw cause)))))))
+
+(defn- invalid-media
+  []
+  (ex/raise :type :validation
+            :code :inconsistent-penpot-file
+            :hint "the penpot file contains an invalid or unresolved image reference"
+            ::wrk/non-retryable true))
+
+(defn- get-catalog-ids
+  [data]
+  (let [catalog (:media data)]
+    (when-not (or (nil? catalog) (map? catalog))
+      (invalid-media))
+    (let [ids (:catalog (mrefs/get-reference-ids (select-keys data [:media])))]
+      ;; An invalid key/body pair, or two spellings of the same UUID, does
+      ;; not identify an unambiguous catalog entry.
+      (when-not (= (count ids) (count catalog))
+        (invalid-media))
+      ids)))
+
+(defn- validate-media-references
+  [data rows]
+  (let [catalog (get-catalog-ids data)
+        images  (:images (mrefs/get-reference-ids data))]
+    (when-not (and (every? #(contains? rows %) catalog)
+                   (every? #(contains? rows %) images))
+      (invalid-media))))
+
+(defn- get-local-media
+  [file-id entries]
+  (when-not (or (nil? entries) (sequential? entries))
+    (invalid-media))
+  (reduce (fn [rows entry]
+            (let [id (mrefs/parse-id (:id entry))]
+              (when-not (and id (uuid? (:media-id entry))
+                             (or (nil? (:thumbnail-id entry))
+                                 (uuid? (:thumbnail-id entry))))
+                (invalid-media))
+              (let [row (-> (select-keys entry [:name :width :height :mtype :is-local :created-at
+                                                :media-id :thumbnail-id])
+                            (assoc :file-id file-id))]
+                (if-let [previous (get rows id)]
+                  (do
+                    (when-not (= (dissoc previous :id :created-at) (dissoc row :created-at))
+                      (invalid-media))
+                    rows)
+                  (assoc rows id (assoc row :id (uuid/next)))))))
+          {}
+          entries))
+
+(defn- resolve-storage-media
+  [row]
+  (let [bucket    (:media bfc/storage-bucket-by-kind)
+        original  (bfc/lookup-storage-id (:media-id row) bucket)
+        thumbnail (bfc/lookup-storage-id (:thumbnail-id row) bucket)]
+    (when-not original
+      (invalid-media))
+    (assoc row :media-id original :thumbnail-id thumbnail)))
+
+(defn- finalize-file-media
+  [cfg file-id expected-media]
+  (let [file     (bfc/get-file cfg file-id :migrate? false)
+        data     (:data file)
+        realized (:data (fdata/realize cfg file))
+        rows     (into {} (map (juxt :id identity))
+                       (db/query cfg :file-media-object {:file-id file-id}))
+        pointers (juxt :file-id :media-id :thumbnail-id)
+        _        (when-not (and (= (count expected-media) (count rows))
+                                (every? (fn [row]
+                                          (= (pointers (resolve-storage-media row))
+                                             (pointers (get rows (:id row)))))
+                                        expected-media))
+                   (invalid-media))
+        _        (validate-media-references realized rows)
+        catalog  (:media (mrefs/relink-references (select-keys realized [:media]) rows {}))]
+    (when-not (= (:media data) catalog)
+      ;; Only the root catalog changes here. Keep the original file map
+      ;; with its storage pointer and the existing page/component fragments.
+      (bfc/update-file! cfg file
+                        :data (assoc data :media catalog)
+                        ::bfc/previous-fragment-ids (fdata/get-used-pointer-ids data)))))
 
 (defn- read-import-v1
   [{:keys [::db/conn ::bfc/project-id ::bfc/profile-id ::bfc/input] :as cfg}]
@@ -462,7 +608,7 @@
   (bfc/configure-import-transaction cfg)
 
   (pu/with-open [input (zstd-input-stream input)
-                 input (io/data-input-stream input)]
+                 ^DataInputStream input (io/data-input-stream input)]
     (binding [bfc/*state* (volatile! {:media [] :index {}})]
       (let [team      (teams/get-team conn
                                       :profile-id profile-id
@@ -483,14 +629,24 @@
                     (read-section options))))
               [:v1/metadata :v1/files :v1/rels :v1/sobjects])
 
+        ;; The declared last block can end before Zstd validates the frame.
+        (when-not (= -1 (.read input))
+          (ex/raise :type :validation
+                    :code :invalid-penpot-file
+                    :hint "unexpected content after the last penpot file section"))
+
         (bfm/apply-pending-migrations! cfg)
 
         ;; Knowing that the ids of the created files are in index,
         ;; just lookup them and return them in the same shape as v3. The
         ;; metadata of an old package may repeat a file id, so the answer
         ;; carries one id per imported file.
-        (let [files (-> bfc/*state* deref :files)]
-          {:file-ids (into [] (comp (keep #(get-in @bfc/*state* [:index %])) (distinct)) files)})))))
+        (let [files    (-> bfc/*state* deref :files)
+              file-ids (into [] (comp (keep #(get-in @bfc/*state* [:index %])) (distinct)) files)
+              media    (group-by :file-id (:media @bfc/*state*))]
+          (doseq [file-id file-ids]
+            (finalize-file-media cfg file-id (get media file-id)))
+          {:file-ids file-ids})))))
 
 (defmethod read-import :v1
   [options]
@@ -525,9 +681,7 @@
         (when (not= file-id expected-file-id)
           (ex/raise :type :validation
                     :code :inconsistent-penpot-file
-                    :found-id file-id
-                    :expected-id expected-file-id
-                    :hint "the penpot file seems corrupt, found unexpected uuid (file-id)"))
+                    :hint "unexpected file entry in the penpot file"))
 
         (if (contains? @imported file-id)
           ;; Old exports could repeat a file id in the metadata (the file was
@@ -558,22 +712,25 @@
                        ::l/sync? true)
                 (vswap! bfc/*state* update :thumbnails bfc/into-vec thumbnails)))
 
-            (when (seq media)
-              ;; Update index with media
-              (l/dbg :hint "update index with media" :total (count media) ::l/sync? true)
-              (vswap! bfc/*state* update :index bfc/update-index (map :id media))
-
-              ;; Store file media for later insertion
-              (l/dbg :hint "update media references" ::l/sync? true)
-              (vswap! bfc/*state* update :media into (map #(update % :id bfc/lookup-index)) media))
-
-            (let [file (-> file
+            (let [rows (get-local-media file-id' media)
+                  _    (when-not (every? #(contains? rows %) (get-catalog-ids (:data file)))
+                         (invalid-media))
+                  file (-> file
                            (assoc :id file-id')
                            (cond-> (and (= idx 0) (some? name))
                              (assoc :name name))
                            (assoc :project-id project-id)
                            (dissoc :thumbnails :deleted-at))
-                  file (bfc/process-file system file)]
+                  file (bfc/process-file system file :media-local true)
+                  _    (validate-media-references (:data file) rows)
+                  file (update file :data
+                               (fn [data]
+                                 (-> (cond-> data
+                                       (contains? data :media)
+                                       (update :media update-vals #(dissoc % :deleted-at)))
+                                     (mrefs/relink-references rows {}))))]
+
+              (vswap! bfc/*state* update :media into (vals rows))
 
               ;; All features that are enabled and requires explicit migration
               ;; are added to the state for a posterior migration step.
@@ -634,11 +791,41 @@
                   :lib-id (:library-file-id rel)
                   ::l/sync? true))))))
 
+(defn- store-storage-blob
+  [storage timestamp id mdata size resource hash buckets]
+  (let [[resource size hash]
+        (if (bfc/svg-object? mdata)
+          (let [raw (if (bytes? resource)
+                      resource
+                      (with-open [input (jio/input-stream resource)]
+                        (io/read input)))
+                {:keys [bytes size hash]} (bfc/sanitize-imported-svg mdata raw)]
+            [bytes size hash])
+          [resource size hash])]
+    (when (seq buckets)
+      (let [content (-> (sto/content resource size)
+                        (sto/wrap-with-hash hash))]
+        (doseq [bucket buckets]
+          (let [object (sto/put-object! storage
+                                        (assoc mdata
+                                               :bucket bucket
+                                               ::sto/content content
+                                               ::sto/deduplicate? true
+                                               ::sto/touched-at timestamp))]
+            (vswap! bfc/*state* bfc/assoc-storage-id id bucket (:id object))))))))
+
 (defmethod read-section :v1/sobjects
   [{:keys [::db/conn ::bfc/input ::bfc/timestamp] :as cfg}]
-  (let [storage (sto/resolve cfg)
-        ids     (read-obj! input)
-        thumb?  (into #{} (map :media-id) (:thumbnails @bfc/*state*))]
+  (let [storage    (sto/resolve cfg)
+        ids        (read-obj! input)
+        seen       (volatile! {})
+
+        ;; The bucket of every object is decided by the reference that uses
+        ;; it: an object shared by references of different buckets is stored
+        ;; once per bucket.
+        references (-> {}
+                       (bfc/collect-storage-references :media (:media @bfc/*state*))
+                       (bfc/collect-storage-references :thumbnail (:thumbnails @bfc/*state*)))]
 
     (doseq [expected-storage-id ids]
       (let [id    (read-uuid! input)
@@ -653,37 +840,25 @@
 
         (l/dbg :hint "readed storage object" :id (str id) ::l/sync? true)
 
-        (let [[size resource] (read-stream! input)
-              [resource size] (if (bfc/svg-object? mdata)
-                                (let [raw (if (bytes? resource)
-                                            resource
-                                            (with-open [istream (jio/input-stream resource)]
-                                              (io/read istream)))
-                                      {:keys [bytes size]} (bfc/sanitize-imported-svg mdata raw)]
-                                  [bytes size])
-                                [resource size])
-              hash            (sto/calculate-hash resource)
-              content         (-> (sto/content resource size)
-                                  (sto/wrap-with-hash hash))
-
-              params          (-> mdata
-                                  (assoc ::sto/content content)
-                                  (assoc ::sto/deduplicate? true)
-                                  (assoc ::sto/touched-at timestamp))
-
-              params          (if (thumb? id)
-                                (assoc params :bucket "file-object-thumbnail")
-                                (assoc params :bucket "file-media-object"))
-
-              sobject         (sto/put-object! storage params)]
-
-          (l/dbg :hint "persisted storage object"
-                 :old-id (str id)
-                 :new-id (str (:id sobject))
-                 :is-thumbnail (boolean (thumb? id))
-                 ::l/sync? true)
-
-          (vswap! bfc/*state* update :index assoc id (:id sobject)))))
+        (let [[size resource] (read-stream! input)]
+          (try
+            (let [hash      (sto/calculate-hash resource)
+                  signature [size (:content-type mdata) hash]]
+              (when (and (contains? mdata :hash) (not= hash (:hash mdata)))
+                (ex/raise :type :validation
+                          :code :inconsistent-penpot-file
+                          :hint "storage object content does not match its declared hash"))
+              (if-let [previous (get @seen id)]
+                (when-not (= previous signature)
+                  (ex/raise :type :validation
+                            :code :inconsistent-penpot-file
+                            :hint "conflicting copies of a storage object"))
+                (do
+                  (vswap! seen assoc id signature)
+                  (store-storage-blob storage timestamp id mdata size resource hash (get references id)))))
+            (finally
+              (when-not (bytes? resource)
+                (fs/delete resource)))))))
 
     (doseq [item (:media @bfc/*state*)]
       (l/dbg :hint "inserting file media object"
@@ -691,18 +866,13 @@
              :file-id (str (:file-id item))
              ::l/sync? true)
 
-      (let [file-id (bfc/lookup-index (:file-id item))]
-        (if (= file-id (:file-id item))
-          (l/warn :hint "ignoring file media object" :file-id (str file-id) ::l/sync? true)
-          (db/insert! conn :file-media-object
-                      (-> item
-                          (dissoc :deleted-at)
-                          (assoc :file-id file-id)
-                          (d/update-when :media-id bfc/lookup-index)
-                          (d/update-when :thumbnail-id bfc/lookup-index))))))
+      (db/insert! conn :file-media-object (resolve-storage-media item)))
 
     (doseq [item (:thumbnails @bfc/*state*)]
-      (let [item (update item :media-id bfc/lookup-index)]
+      (let [id   (bfc/lookup-storage-id (:media-id item) (:thumbnail bfc/storage-bucket-by-kind))
+            item (assoc item :media-id id)]
+        (when-not id
+          (invalid-media))
         (l/dbg :hint "inserting file object thumbnail"
                :file-id (str (:file-id item))
                :media-id (str (:media-id item))
@@ -784,15 +954,8 @@
 
     (l/info :hint "import: started" :id (str id))
     (try
-      (binding [*position* (atom 0)]
-        (pu/with-open [input (io/input-stream input)]
-          (read-import! (assoc cfg ::bfc/input input))))
-
-      (catch ZstdIOException cause
-        (ex/raise :type :validation
-                  :code :invalid-penpot-file
-                  :hint "invalid penpot file received: probably truncated"
-                  :cause cause))
+      (pu/with-open [input (io/input-stream input)]
+        (read-import! (assoc cfg ::bfc/input input)))
 
       (catch Throwable cause
         (vreset! cs cause)

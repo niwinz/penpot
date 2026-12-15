@@ -705,6 +705,68 @@
 
     (walk/postwalk process-form data)))
 
+(defn relink-file-refs
+  "Remap file and library references without visiting image descriptors or
+   opaque data. The page and component payloads must be realized."
+  [data lookup-index]
+  (letfn [(link [id]
+            (if (uuid? id) (lookup-index id) id))
+          (items [values f]
+            (cond
+              (vector? values) (mapv f values)
+              (list? values) (into (empty values) (rseq (mapv f values)))
+              (sequential? values) (seq (mapv f values))
+              :else values))
+          (paint [value]
+            (-> value
+                (d/update-when :fill-color-ref-file link)
+                (d/update-when :stroke-color-ref-file link)
+                (d/update-when :typography-ref-file link)))
+          (fill [value]
+            (-> value
+                (paint)
+                (d/update-when :fills items paint)))
+          (paints [value]
+            (-> value
+                (paint)
+                (d/update-when :fills items fill)
+                (d/update-when :strokes items paint)))
+          (text-node [node]
+            (-> node
+                (paints)
+                (d/update-when :children items text-node)))
+          (effect-color [value]
+            (-> value
+                (d/update-when :file-id link)
+                (d/update-when :ref-file link)))
+          (effect [value]
+            (-> value
+                (d/update-when :file-id link)
+                (d/update-when :color effect-color)))
+          (grid [value]
+            (-> value
+                (effect)
+                (d/update-when :params effect)))
+          (shape [value]
+            (cond-> (-> value
+                        (paints)
+                        (d/update-when :component-file link)
+                        (d/update-when :shadow items effect)
+                        (d/update-when :grids items grid))
+              (= :text (:type value))
+              (-> (d/update-when :content text-node)
+                  (d/update-when :position-data items paints))))
+          (container [value]
+            (d/update-when value :objects d/update-vals shape))
+          (page [value]
+            (-> value
+                (container)
+                (d/update-when :default-grids d/update-vals grid)
+                (d/update-in-when [:options :saved-grids] d/update-vals grid)))]
+    (-> data
+        (d/update-when :pages-index d/update-vals page)
+        (d/update-when :components d/update-vals container))))
+
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; SHAPES ORGANIZATION
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;

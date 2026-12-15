@@ -72,6 +72,8 @@
     :backend-openapi-doc
     ;; Disable it to start the RPC without the worker.
     :backend-worker
+    ;; Opt-in compatibility for self-contained v1 Penpot imports.
+    :binfile-v1-import
     ;; Enables automatic admission of jobs that index file payload references.
     :file-data-refs-scheduler
     ;; Media diagnostics and new deletion deadlines.

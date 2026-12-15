@@ -1192,6 +1192,14 @@ PENPOT_BINFILE_IMPORT_MAX_ZIP_ENTRIES: 500000
 
 Raise a limit only as far as your server's memory allows: the import reads each design data entry into memory. These limits apply to the current `.penpot` format. Files in the deprecated v1 format keep a fixed 100 MiB limit per media object.
 
+### Legacy v1 imports
+
+Penpot disables import of deprecated v1 `.penpot` files by default. To import a self-contained v1 package, set `PENPOT_FLAGS: [...] enable-binfile-v1-import` on the backends and workers that handle imports. This setting does not grant project access or affect v3 import and export. Opt-in v1 import still rejects images whose metadata or original bytes are missing from the package. It can omit a missing optional image thumbnail.
+
+During a rolling upgrade, workers from earlier releases can still import v1 while upgraded workers reject it. Upgrade all import workers before relying on the default. To convert an old archive, import it on a Penpot version that accepts it, then re-export the files in the current v3 format.
+
+The same flag applies when cloning built-in templates. Before relying on the default, make sure the templates that users can select are available in v3, including any files cached locally under `builtin-templates`.
+
 ## Frontend
 
 In comparison with backend, frontend only has a small number of runtime configuration

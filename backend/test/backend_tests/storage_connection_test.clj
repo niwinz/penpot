@@ -11,6 +11,7 @@
    [app.binfile.v3 :as v3]
    [app.common.thumbnails :as thc]
    [app.common.uuid :as uuid]
+   [app.config :as cf]
    [app.db :as db]
    [app.http.assets :as assets]
    [app.http.session :as session]
@@ -82,10 +83,11 @@
                                ::sto/storage (assoc storage ::db/pool pool)
                                ::bfc/file-ids #{(:id file)})
                         (io/output-stream output)))
-    (let [result (v1/import-files! (assoc th/*system*
-                                          ::bfc/profile-id (:id profile)
-                                          ::bfc/project-id (:default-project-id profile)
-                                          ::bfc/input output))
+    (let [result (binding [cf/flags (conj cf/flags :binfile-v1-import)]
+                   (v1/import-files! (assoc th/*system*
+                                            ::bfc/profile-id (:id profile)
+                                            ::bfc/project-id (:default-project-id profile)
+                                            ::bfc/input output)))
           imported (first (:file-ids result))
           thumbs (db/query th/*system* :file-tagged-object-thumbnail {:file-id imported})]
       (t/is (= 1 (count thumbs)))

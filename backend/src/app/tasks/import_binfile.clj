@@ -241,6 +241,19 @@
                                  (db/json metadata) job-id])))
     nil))
 
+(defn- get-input-version
+  [params input]
+  (or (:version params)
+      (try
+        (bf.v1/get-import-version input)
+        (catch Exception cause
+          (if (= :unsupported-version (:code (ex-data cause)))
+            (throw cause)
+            (ex/raise :type :validation
+                      :code :invalid-binfile
+                      :hint "invalid binfile package"
+                      :cause cause))))))
+
 (defn- prepare-upload
   [cfg context params]
   (let [job-id (:id context)
@@ -251,6 +264,7 @@
         path  (volatile! nil)]
     (try
       (check)
+      (bf.v1/check-import-enabled (:version params))
       (let [input    (:path (db/tx-run! cfg
                                         (fn [tx-cfg]
                                           (media/assemble-chunks
@@ -263,18 +277,10 @@
                                              (when job-id
                                                (jobs/protect-attempt tx-cfg job-id)))))))
             _        (check)
-            version  (try
-                       (or (:version params)
-                           (case (bfc/parse-file-format input)
-                             :binfile-v3 3
-                             1))
-                       (catch Throwable cause
-                         (throw (ex-info "invalid binfile package"
-                                         {:type :validation :code :invalid-binfile
-                                          :hint "invalid binfile package"}
-                                         cause))))
+            version  (get-input-version params input)
             _        (persist-preparation cfg context {:version version})
             _        (check)
+            _        (bf.v1/check-import-enabled version)
             manifest (when (= version 3)
                        (try
                          (bf.v3/get-manifest cfg input)
@@ -338,7 +344,8 @@
                                                 (prepare-upload (db/own-transaction cfg) context params)
                                                 [(js/load-input cfg context) params])]
                             (vreset! input path)
-                            (import-files tx-cfg context params path))))]
+                            (let [version (get-input-version params path)]
+                              (import-files tx-cfg context (assoc params :version version) path)))))]
         (submit-file-created-events (db/own-transaction cfg) context team (:file-ids result))
         result)
       (finally

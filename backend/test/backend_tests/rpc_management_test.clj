@@ -22,6 +22,7 @@
    [app.rpc :as rpc]
    [app.rpc.commands.files :as files]
    [app.rpc.commands.management :as management]
+   [app.setup.templates :as templates]
    [app.storage :as sto]
    [backend-tests.helpers :as th]
    [backend-tests.storage-test :refer [configure-storage-backend]]
@@ -1468,22 +1469,45 @@
         (t/is (= (:file-id item1) (:id file1)))
         (t/is (= (:library-file-id item1) (:id file2)))))))
 
-(t/deftest clone-template
+(defn- open-v3-template
+  [_ _]
+  (io/input-stream (io/resource "backend_tests/test_files/svg-attrs-camel-case.penpot")))
+
+(t/deftest clone-template-in-the-current-format
+  (let [profile (th/create-profile* 1 {:is-active true})
+        project (:default-project-id profile)]
+    (with-redefs [templates/get-template-stream open-v3-template]
+      (let [out    (th/command! {::th/type :clone-template
+                                 ::rpc/profile-id (:id profile)
+                                 :project-id project
+                                 :template-id "test"})
+            events (th/consume-sse (:result out))]
+        (t/is (th/success? out))
+        (t/is (= :end (first (last events))))
+        (t/is (= 1 (count (th/db-query :file {:project-id project}))))))))
+
+(t/deftest clone-template-rejects-v1-by-default
+  (let [profile (th/create-profile* 1 {:is-active true})
+        project (:default-project-id profile)]
+    (binding [cf/flags (disj cf/flags :binfile-v1-import)]
+      (let [out    (th/command! {::th/type :clone-template
+                                 ::rpc/profile-id (:id profile)
+                                 :project-id project
+                                 :template-id "test"})
+            events (th/consume-sse (:result out))]
+        (t/is (= :error (first (last events))))
+        (t/is (empty? (th/db-query :file {:project-id project})))))))
+
+(t/deftest clone-template-imports-a-self-contained-v1-with-opt-in
   (let [prof    (th/create-profile* 1 {:is-active true})
         data    {::th/type :clone-template
                  ::rpc/profile-id (:id prof)
                  :project-id (:default-project-id prof)
-                 :template-id "test"}
-
-        out     (th/command! data)]
-    ;; (th/print-result! out)
-
-    (t/is (nil? (:error out)))
-    (let [result (:result out)]
-      (t/is (fn? result))
-
-      (let [events (th/consume-sse result)]
-        (t/is (= 5 (count events)))
+                 :template-id "test"}]
+    (binding [cf/flags (conj cf/flags :binfile-v1-import)]
+      (let [out    (th/command! data)
+            events (th/consume-sse (:result out))]
+        (t/is (th/success? out))
         (t/is (= :end (first (last events))))))))
 
 (t/deftest get-list-of-buitin-templates
@@ -1502,22 +1526,23 @@
   ;; The per-file `create-file` events are built by hand, so they do not pass
   ;; through the generic resolver: the command must copy the team id itself.
   (with-mocks [audit-mock {:target 'app.loggers.audit/submit :return nil}]
-    (th/with-audit-config (conj cf/flags :nexus)
-      (let [prof    (th/create-profile* 1 {:is-active true})
-            team    (th/create-team* 1 {:profile-id (:id prof)})
-            project (th/create-project* 1 {:profile-id (:id prof)
-                                           :team-id (:id team)})
-            out     (th/command! {::th/type :clone-template
-                                  ::rpc/profile-id (:id prof)
-                                  :project-id (:id project)
-                                  :template-id "test"})]
-        (t/is (th/success? out))
-        (th/consume-sse (:result out))
-        (let [events (->> (:call-args-list @audit-mock)
-                          (map second)
-                          (filter #(= "create-file" (:name %))))]
-          (t/is (seq events))
-          (t/is (every? #(= (:id team) (get-in % [:props :team-id])) events)))))))
+    (with-redefs [templates/get-template-stream open-v3-template]
+      (th/with-audit-config (conj cf/flags :nexus)
+        (let [prof    (th/create-profile* 1 {:is-active true})
+              team    (th/create-team* 1 {:profile-id (:id prof)})
+              project (th/create-project* 1 {:profile-id (:id prof)
+                                             :team-id (:id team)})
+              out     (th/command! {::th/type :clone-template
+                                    ::rpc/profile-id (:id prof)
+                                    :project-id (:id project)
+                                    :template-id "test"})]
+          (t/is (th/success? out))
+          (th/consume-sse (:result out))
+          (let [events (->> (:call-args-list @audit-mock)
+                            (map second)
+                            (filter #(= "create-file" (:name %))))]
+            (t/is (seq events))
+            (t/is (every? #(= (:id team) (get-in % [:props :team-id])) events))))))))
 
 (t/deftest duplicate-project-audit-events-carry-entity-ids
   ;; The duplicated project and files are created by internal calls, so the
