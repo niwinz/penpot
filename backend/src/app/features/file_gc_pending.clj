@@ -37,21 +37,6 @@
                                        ) AS present" file-id]))
       (register cfg file-id "fragments" (get-fragment-deadline file)))))
 
-(defn- register-media-deadline
-  [cfg file-id deadline]
-  (db/exec-one! cfg ["INSERT INTO file_gc_pending (file_id, gc, next_attempt_at)
-                      VALUES (?, 'media', ?)
-                      ON CONFLICT (file_id, gc) DO UPDATE
-                        SET next_attempt_at = greatest(file_gc_pending.next_attempt_at,
-                                                       excluded.next_attempt_at),
-                            media_after_id = NULL,
-                            media_main_xid = NULL,
-                            media_main_tid = NULL,
-                            media_age_cutoff = NULL,
-                            media_clean_delay = NULL,
-                            media_young_deadline = NULL"
-                     file-id deadline]))
-
 (defn register-media
   "Register a media check. An attachment may also set its own inactivity floor."
   ([cfg file-id] (register-media cfg file-id nil))
@@ -66,4 +51,4 @@
          (let [start (if (and attached-at (ct/is-after? attached-at modified-at))
                        attached-at
                        modified-at)]
-           (register-media-deadline cfg file-id (ct/plus start (cf/get-file-clean-delay)))))))))
+           (register cfg file-id "media" (ct/plus start (cf/get-file-clean-delay)))))))))

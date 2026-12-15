@@ -18,7 +18,7 @@
 ## Rollout and operations
 
 - `file-data-refs-scheduler` is a backend config flag enabled by default. Disabling it pauses automatic index admission, including a queued scheduler job. It does not stop publication by writers, `index-file-data-refs`, or fragment cleanup; it is independent of `feature-fdata-pointer-map`.
-- `file-media-gc` admits media checks and enables their signals; `file-media-gc-mark` allows a certified check to write `file_media_object.deleted_at`. Both default off. Disabling them does not stop `purge-file-media-objects` or cancel existing deletion dates.
+- `file-media-gc` admits media checks and enables their signals; `file-media-gc-mark` allows a certified check to write `file_media_object.deleted_at`. Both are enabled by default. Use `disable-file-media-gc-mark` to keep checks in diagnostic mode or `disable-file-media-gc` to stop checks and signals. Neither stops `purge-file-media-objects` or cancels existing deletion dates.
 
 - In a rolling release old and new processes may share the database: inspect migrations, new writes and feature activation for effects on processes still running the old version. File compatibility after a rollback or import is a separate question from coexistence during rollout.
 - For manual instance operations see `operations/README.md`; procedures may include online steps or require a stop. For release communication and the issue-based `breaking change` label and note contract see `mem:workflow/updating-changelog`.

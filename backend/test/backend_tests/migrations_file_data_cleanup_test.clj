@@ -149,16 +149,28 @@
                                WHERE table_schema = 'public' AND table_name = 'file_media_object'
                                  AND column_name IN ('gc_marked', 'gc_marked_at')"]))))
 
-(t/deftest upgrading-from-before-media-coverage-preserves-a-media-deadline
+(t/deftest startup-has-no-media-scan-progress
+  (t/is (nil? (get-step "0184-")))
+  (t/is (empty? (th/db-exec! ["SELECT step FROM migrations
+                               WHERE module = 'main' AND step = '0184-add-file-media-gc-progress'"])))
+  (t/is (= #{"file_id" "gc" "next_attempt_at"}
+           (into #{} (map :column-name)
+                 (th/db-exec! ["SELECT column_name FROM information_schema.columns
+                                 WHERE table_schema = 'public' AND table_name = 'file_gc_pending'"])))))
+
+(t/deftest upgrading-from-before-media-coverage-preserves-media-and-pending-deadlines
   (with-fixture
     (fn [conn]
       (db/exec! conn ["CREATE TABLE file_data_refs (file_id uuid, file_data_id uuid);
                        CREATE TABLE file_gc_pending (file_id uuid, gc text, next_attempt_at timestamptz);
                        CREATE TABLE file_media_object (id integer PRIMARY KEY, deleted_at timestamptz);
+                       INSERT INTO file_gc_pending VALUES ('00000000-0000-0000-0000-000000000001', 'media', '2000-01-02');
                        INSERT INTO file_media_object VALUES (1, '2000-01-01');"])
-      (let [before (db/exec-one! conn ["SELECT * FROM file_media_object WHERE id = 1"])]
+      (let [media   (db/exec-one! conn ["SELECT * FROM file_media_object WHERE id = 1"])
+            pending (db/exec-one! conn ["SELECT * FROM file_gc_pending WHERE gc = 'media'"])]
         (mg/migrate! conn {:name "main"
                            :steps (drop-while #(not (str/starts-with? (:name %) "0182-"))
                                               migrations/migrations)})
-        (t/is (= before (db/exec-one! conn ["SELECT * FROM file_media_object WHERE id = 1"])))
-        (t/is (= #{:id :deleted-at} (set (keys before))))))))
+        (t/is (= media (db/exec-one! conn ["SELECT * FROM file_media_object WHERE id = 1"])))
+        (t/is (= pending (db/exec-one! conn ["SELECT * FROM file_gc_pending WHERE gc = 'media'"])))
+        (t/is (= #{:file-id :gc :next-attempt-at} (set (keys pending))))))))

@@ -79,8 +79,7 @@
     (th/db-update! :file {:modified-at old} {:id file-id})
     (th/db-update! :file-media-object {:created-at old} {:id unused})
     (th/db-insert! :file-gc-pending {:file-id file-id :gc "media" :next-attempt-at old})
-    (binding [cf/flags (conj cf/flags :file-media-gc :file-media-gc-mark)]
-      (t/is (= 1 (:marked (th/run-task! :file-media-gc {:file-id file-id})))))
+    (t/is (= 1 (:marked (th/run-task! :file-media-gc {:file-id file-id}))))
     (t/is (some? (:deleted-at (get-media unused))))
     (create-file profile 2)
     (let [future-id (create-media file-id blob-id nil (ct/in-future "1h"))

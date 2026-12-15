@@ -232,6 +232,8 @@
    :enable-backend-openapi-doc
    :enable-backend-worker
    :enable-file-data-refs-scheduler
+   :enable-file-media-gc
+   :enable-file-media-gc-mark
    :enable-audit-log-gc
    :enable-secure-session-cookies
    :enable-email-verification

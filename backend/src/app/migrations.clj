@@ -611,10 +611,7 @@
     :fn (mg/resource "app/migrations/sql/0181-delete-ephemeral-file-revisions.sql")}
 
    {:name "0182-add-file-data-media-coverage"
-    :fn (mg/resource "app/migrations/sql/0182-add-file-data-media-coverage.sql")}
-
-   {:name "0184-add-file-media-gc-progress"
-    :fn (mg/resource "app/migrations/sql/0184-add-file-media-gc-progress.sql")}])
+    :fn (mg/resource "app/migrations/sql/0182-add-file-data-media-coverage.sql")}])
 
 (defn apply-migrations!
   [pool name migrations]
