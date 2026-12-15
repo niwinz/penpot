@@ -8,6 +8,7 @@
   (:require
    [app.binfile.common :as bfc]
    [app.common.exceptions :as ex]
+   [app.common.features :as cfeat]
    [app.common.time :as ct]
    [app.common.types.shape :as cts]
    [app.common.uuid :as uuid]
@@ -17,7 +18,7 @@
    [app.features.file-gc-pending :as pending]
    [app.features.file-media-gc :as media]
    [app.jobs :as jobs]
-   [app.tasks.file-media-gc :as marker]
+   [app.rpc :as-alias rpc]
    [app.util.blob :as blob]
    [backend-tests.helpers :as th]
    [clojure.test :as t])
@@ -48,9 +49,29 @@
   [id]
   (th/db-get :file-media-object {:id id} {::db/remove-deleted false}))
 
+(defn- insert-media-batch
+  [file-id storage-id n]
+  (th/db-exec-one!
+   ["INSERT INTO file_media_object
+       (id, file_id, media_id, is_local, name, width, height, mtype, created_at)
+     SELECT gen_random_uuid(), ?, ?, true, 'batch', 1, 1, 'image/png', ?
+       FROM generate_series(1, ?::integer)"
+    file-id storage-id (ct/in-past "72h") n]))
+
+(defn- get-batch-counts
+  [file-id]
+  (th/db-exec-one!
+   ["SELECT count(*) AS total, count(deleted_at) AS marked
+       FROM file_media_object WHERE file_id = ? AND name = 'batch'" file-id]))
+
 (defn- get-pending
   [file-id]
   (th/db-get :file-gc-pending {:file-id file-id :gc "media"}))
+
+(defn- get-pending-version
+  [file-id]
+  (th/db-exec-one! ["SELECT xmin::text AS row_xid, ctid::text AS row_tid
+                       FROM file_gc_pending WHERE file_id = ? AND gc = 'media'" file-id]))
 
 (defn- mark
   [file-id]
@@ -65,6 +86,33 @@
                                :data (blob/encode {:commits [commit]})})
     revision))
 
+(defn- write-main
+  [file-id data]
+  (th/db-update! :file-data {:data (blob/encode data) :backend "db" :storage-object-id nil}
+                 {:file-id file-id :id file-id}))
+
+(defn- get-payload-version
+  [file-id id]
+  (th/db-exec-one! ["SELECT xmin::text AS row_xid, ctid::text AS row_tid
+                      FROM file_data WHERE file_id = ? AND id = ?" file-id id]))
+
+(defn- with-speculative-mark
+  [id before-proof run]
+  (let [lock-scope media/with-locked-scope
+        calls     (volatile! 0)]
+    (with-redefs [media/with-locked-scope
+                  (fn [cfg source f]
+                    (vswap! calls inc)
+                    (t/is (db/connection? (::db/conn cfg)))
+                    (t/is (some? (:deleted-at (db/get* cfg :file-media-object {:id id}
+                                                       {::db/remove-deleted false}))))
+                    (t/is (nil? (:deleted-at (get-media id))))
+                    (before-proof cfg #(lock-scope cfg source f)))]
+      (try
+        (run)
+        (finally
+          (t/is (= 1 @calls)))))))
+
 (t/deftest marks-old-media-but-keeps-a-recent-clone-in-an-idle-file
   (let [file-id (create-file 1 (th/create-profile* 1))
         old     (insert-media file-id)
@@ -75,15 +123,19 @@
     (t/is (nil? (:deleted-at (get-media fresh))))
     (t/is (ct/is-after? (:next-attempt-at (get-pending file-id)) (ct/now)))))
 
-(t/deftest diagnosis-leaves-an-unused-object-and-its-pending-check-untouched
+(t/deftest diagnosis-samples-at-most-100-rows-and-leaves-the-check-untouched
   (let [file-id (create-file 1 (th/create-profile* 1))
         id      (insert-media file-id)
-        pending (get-pending file-id)]
+        check   (get-pending file-id)
+        version (get-pending-version file-id)]
+    (insert-media-batch file-id (:media-id (get-media id)) 101)
     (binding [cf/flags (-> cf/flags (disj :file-media-gc-mark) (conj :file-media-gc))]
-      (t/is (= {:status "diagnostic" :candidates 1 :marked 0}
+      (t/is (= {:status "diagnostic" :candidates 100 :marked 0}
                (th/run-task! :file-media-gc {:file-id file-id}))))
     (t/is (nil? (:deleted-at (get-media id))))
-    (t/is (= pending (get-pending file-id)))))
+    (t/is (= {:total 101 :marked 0} (get-batch-counts file-id)))
+    (t/is (= check (get-pending file-id)))
+    (t/is (= version (get-pending-version file-id)))))
 
 (t/deftest a-second-file-in-trash-prevents-proving-local-media-scope
   (let [profile (th/create-profile* 1)
@@ -95,26 +147,18 @@
     (t/is (nil? (:deleted-at (get-media id))))
     (t/is (some? (get-pending file-id)))))
 
-(t/deftest a-main-rewrite-at-the-same-revision-does-not-authorize-marks
-  (let [file-id (create-file 1 (th/create-profile* 1))
-        id      (insert-media file-id)
-        read    media/read-main]
-    (with-redefs [media/read-main (fn [cfg id]
-                                    (let [source (read cfg id)]
-                                      (th/db-exec-one! ["UPDATE file_data SET data = data WHERE file_id = ? AND id = ?" id id])
-                                      source))]
-      (t/is (= "scope-or-version-changed" (:status (mark file-id)))))
-    (t/is (nil? (:deleted-at (get-media id))))
-    (t/is (some? (get-pending file-id)))
-    (t/is (= 1 (:marked (mark file-id))))))
-
 (t/deftest history-protects-the-exact-media-id
   (let [file-id  (create-file 1 (th/create-profile* 1))
         used     (insert-media file-id)
         unused   (insert-media file-id)
-        revision (insert-revision file-id used)]
+        revision (insert-revision file-id used)
+        check    (get-pending file-id)
+        version  (get-pending-version file-id)]
     (t/is (= "incomplete-history" (:status (mark file-id))))
     (t/is (nil? (:deleted-at (get-media unused))))
+    (t/is (nil? (:deleted-at (get-media used))))
+    (t/is (= check (get-pending file-id)))
+    (t/is (= version (get-pending-version file-id)))
     (th/run-task! :index-file-data-refs {:file-id file-id :file-data-id revision})
     (t/is (= 1 (:marked (mark file-id))))
     (t/is (nil? (:deleted-at (get-media used))))
@@ -131,47 +175,163 @@
     (t/is (= {:complete true :used #{id}}
              (db/run! th/*system* media/get-historical-uses [id])))))
 
-(t/deftest an-undated-revision-without-its-payload-keeps-the-check-pending
+(t/deftest revisions-with-only-legacy-changes-do-not-protect-media
+  (let [file-id (create-file 1 (th/create-profile* 1))
+        dated   (insert-media file-id)
+        undated (insert-media file-id)]
+    (th/db-insert! :file-change {:file-id file-id :kind 2 :revn 1
+                                 :changes (blob/encode [{:type :add-media :object {:id dated}}])
+                                 :deleted-at (ct/in-future "1h")})
+    (th/db-insert! :file-change {:file-id file-id :kind 2 :revn 2
+                                 :changes (blob/encode [{:type :add-media :object {:id undated}}])})
+    (t/is (= {:status "checked" :candidates 2 :marked 2} (mark file-id)))
+    (t/is (some? (:deleted-at (get-media dated))))
+    (t/is (some? (:deleted-at (get-media undated))))
+    (t/is (nil? (get-pending file-id)))))
+
+(t/deftest clearing-a-legacy-revision-date-does-not-invalidate-the-proof
   (let [file-id (create-file 1 (th/create-profile* 1))
         id      (insert-media file-id)
-        revision (:id (th/db-insert! :file-change {:file-id file-id :kind 2 :revn 1}))]
+        key     {:file-id file-id :id (uuid/next)}]
+    (th/db-insert! :file-change
+                   (assoc key :kind 2 :revn 1 :deleted-at (ct/in-future "1h")
+                          :changes (blob/encode [{:type :add-media :object {:id id}}])))
+    (with-speculative-mark id
+      (fn [_ lock-scope]
+        (th/db-update! :file-change {:deleted-at nil} key)
+        (lock-scope))
+      #(t/is (= {:status "checked" :candidates 1 :marked 1} (mark file-id))))
+    (t/is (some? (:deleted-at (get-media id))))
+    (t/is (nil? (get-pending file-id)))))
+
+(t/deftest a-retained-snapshot-without-its-payload-keeps-the-check-pending
+  (let [file-id (create-file 1 (th/create-profile* 1))
+        id      (insert-media file-id)
+        check   (get-pending file-id)]
+    (th/db-insert! :file-change {:file-id file-id :kind 1 :revn 1
+                                 :deleted-at (ct/in-future "1h")})
     (t/is (= "incomplete-history" (:status (mark file-id))))
     (t/is (nil? (:deleted-at (get-media id))))
-    (t/is (some? (get-pending file-id)))
-    (th/db-update! :file-change {:deleted-at (ct/in-future "1h")} {:file-id file-id :id revision})
-    (t/is (= 1 (:marked (mark file-id))))))
+    (t/is (= check (get-pending file-id)))))
 
-(t/deftest marking-does-not-commit-after-its-attempt-aborts
+(t/deftest a-claimed-pass-marks-more-than-five-thousand-unused-rows
+  (let [file-id  (create-file 1 (th/create-profile* 1))
+        live     (insert-media file-id)
+        history  (insert-media file-id)
+        dated    (insert-media file-id)
+        young    (insert-media file-id)
+        overlap  (insert-revision file-id history)
+        disjoint (insert-revision file-id (uuid/next))
+        delay    (ct/duration "48h")]
+    ;; Candidate and protected media IDs can share the same storage object.
+    (insert-media-batch file-id (:media-id (get-media history)) 5001)
+    (write-main file-id {:pages-index {} :media {live {:id live}}})
+    (th/db-update! :file-media-object {:deleted-at (ct/in-past "1h")} {:id dated})
+    (th/db-update! :file-media-object {:created-at (ct/in-past "47h")} {:id young})
+    (th/run-task! :index-file-data-refs {:file-id file-id :file-data-id overlap})
+    (th/run-task! :index-file-data-refs {:file-id file-id :file-data-id disjoint})
+    (let [date     (:deleted-at (get-media dated))
+          deadline (ct/plus (:created-at (get-media young)) delay)
+          job-id   (jobs/submit th/*system* {::jobs/name :file-media-gc
+                                             ::jobs/params {:file-id file-id}})]
+      (t/is (= {:total 5001 :marked 0} (get-batch-counts file-id)))
+      (binding [cf/flags (conj cf/flags :file-media-gc :file-media-gc-mark)]
+        (with-redefs [cf/get-file-clean-delay (constantly delay)]
+          (let [job (th/execute-job th/*system* {:id job-id})]
+            (t/is (= "completed" (:status job)))
+            (t/is (= {:status "checked" :candidates 5001 :marked 5001} (:result job))))))
+      (t/is (= {:total 5001 :marked 5001} (get-batch-counts file-id)))
+      (t/is (nil? (:deleted-at (get-media live))))
+      (t/is (nil? (:deleted-at (get-media history))))
+      (t/is (nil? (:deleted-at (get-media young))))
+      (t/is (= date (:deleted-at (get-media dated))))
+      (t/is (= deadline (:next-attempt-at (get-pending file-id)))))))
+
+(t/deftest a-pass-defers-until-the-earliest-young-media-deadline
+  (let [file-id  (create-file 1 (th/create-profile* 1))
+        old      (insert-media file-id)
+        young    (insert-media file-id)
+        younger  (insert-media file-id)
+        now      (th/get-db-time)
+        created  (ct/minus now (ct/duration "47h"))
+        delay    (ct/duration "48h")]
+    (th/db-update! :file-media-object {:created-at created} {:id young})
+    (th/db-update! :file-media-object {:created-at now} {:id younger})
+    (with-redefs [cf/get-file-clean-delay (constantly delay)]
+      (binding [ct/*clock* (ct/fixed-clock now)]
+        (t/is (= {:status "checked" :candidates 1 :marked 1} (mark file-id)))))
+    (t/is (some? (:deleted-at (get-media old))))
+    (t/is (nil? (:deleted-at (get-media young))))
+    (t/is (nil? (:deleted-at (get-media younger))))
+    (t/is (= (ct/plus created delay) (:next-attempt-at (get-pending file-id))))))
+
+(t/deftest a-recent-edit-defers-the-check-without-marking-media
   (let [file-id (create-file 1 (th/create-profile* 1))
         id      (insert-media file-id)
-        params  {:file-id file-id}
-        job-id  (jobs/submit th/*system* {::jobs/name :file-media-gc ::jobs/params params})
-        read    media/read-main]
-    (t/is (= job-id (:id (th/claim-job th/*system* job-id))))
-    (binding [cf/flags (conj cf/flags :file-media-gc :file-media-gc-mark)]
-      (with-redefs [media/read-main (fn [cfg id]
-                                      (let [source (read cfg id)]
-                                        (th/db-update! :job {:status "aborted"} {:id job-id})
-                                        source))]
-        (let [failure (ex/try! (th/run-claimed-handler th/*system* job-id params))]
-          (t/is (= :interrupt (:type (ex-data failure)))))))
+        now     (th/get-db-time)
+        delay   (ct/duration "48h")]
+    (th/db-update! :file {:modified-at now} {:id file-id})
+    (with-redefs [cf/get-file-clean-delay (constantly delay)]
+      (t/is (= "recent-edit" (:status (mark file-id)))))
     (t/is (nil? (:deleted-at (get-media id))))
-    (t/is (some? (get-pending file-id)))))
+    (t/is (= (ct/plus now delay) (:next-attempt-at (get-pending file-id))))))
 
-(defn- insert-ordered-media
-  [file-id n]
-  (sort-by str (repeatedly n #(insert-media file-id))))
+(t/deftest a-main-rewrite-at-the-same-revision-rolls-back-speculative-marks
+  (let [file-id (create-file 1 (th/create-profile* 1))
+        id      (insert-media file-id)
+        check   (get-pending file-id)
+        revn    (:revn (th/db-get :file {:id file-id}))
+        version (get-payload-version file-id file-id)]
+    (with-speculative-mark id
+      (fn [_ lock-scope]
+        (write-main file-id {:pages-index {} :media {id {:id id}}})
+        (lock-scope))
+      #(t/is (= "scope-or-version-changed" (:status (mark file-id)))))
+    (t/is (= revn (:revn (th/db-get :file {:id file-id}))))
+    (t/is (not= version (get-payload-version file-id file-id)))
+    (t/is (nil? (:deleted-at (get-media id))))
+    (t/is (= check (get-pending file-id)))
+    (t/is (= {:status "checked" :candidates 0 :marked 0} (mark file-id)))
+    (t/is (nil? (:deleted-at (get-media id))))))
 
-(defn- write-main
-  [file-id data]
-  (th/db-update! :file-data {:data (blob/encode data) :backend "db" :storage-object-id nil}
-                 {:file-id file-id :id file-id}))
+(t/deftest an-effective-save-rolls-back-speculative-marks
+  (let [profile (th/create-profile* 1)
+        file-id (create-file 1 profile)
+        id      (insert-media file-id)
+        check   (get-pending file-id)
+        file    (bfc/get-file th/*system* file-id :migrate? false)
+        change  {:type :mod-page :id (first (get-in file [:data :pages])) :name "Saved page"}]
+    (with-speculative-mark id
+      (fn [_ lock-scope]
+        (binding [cf/flags (disj cf/flags :auto-file-snapshot)]
+          (let [out (th/command! {::th/type :update-file-v2
+                                  ::rpc/profile-id (:id profile)
+                                  :id file-id
+                                  :session-id (uuid/next)
+                                  :features cfeat/supported-features
+                                  :revn (:revn file)
+                                  :vern (:vern file)
+                                  :commits [(th/editor-commit [change] (:revn file))]})]
+            (t/is (nil? (:error out)))
+            (t/is (= (inc (:revn file)) (get-in out [:result :saved-revn])))))
+        (lock-scope))
+      #(t/is (= "scope-or-version-changed" (:status (mark file-id)))))
+    (t/is (= (inc (:revn file)) (:revn (th/db-get :file {:id file-id}))))
+    (t/is (nil? (:deleted-at (get-media id))))
+    (t/is (= check (get-pending file-id)))))
 
-(defn- get-progress
-  [file-id]
-  (select-keys (get-pending file-id)
-               [:media-after-id :media-main-xid :media-main-tid
-                :media-age-cutoff :media-clean-delay :media-young-deadline]))
+(t/deftest a-second-file-committed-before-the-final-lock-rolls-back-speculative-marks
+  (let [profile (th/create-profile* 1)
+        file-id (create-file 1 profile)
+        id      (insert-media file-id)
+        check   (get-pending file-id)]
+    (with-speculative-mark id
+      (fn [_ lock-scope]
+        (th/create-file* 2 {:profile-id (:id profile) :project-id (:default-project-id profile)})
+        (lock-scope))
+      #(t/is (= "scope-or-version-changed" (:status (mark file-id)))))
+    (t/is (nil? (:deleted-at (get-media id))))
+    (t/is (= check (get-pending file-id)))))
 
 (defn- probe-insert-lock
   []
@@ -181,193 +341,139 @@
     (catch SQLException cause
       (.getSQLState cause))))
 
-(t/deftest rechecks-the-scope-after-the-second-file-commits
-  (let [profile (th/create-profile* 1)
-        file-id (create-file 1 profile)
-        id      (insert-media file-id)
-        check   (get-pending file-id)
-        probe   media/sole-file?
-        probes  (atom 0)]
-    (with-redefs [media/sole-file? (fn [cfg id]
-                                     (let [sole (probe cfg id)]
-                                       ;; The second probe has read, but the write transaction has not started.
-                                       (when (and (not (db/connection? cfg))
-                                                  (= 2 (swap! probes inc)))
-                                         (create-file 2 profile))
-                                       sole))]
-      (t/is (= "scope-or-version-changed" (:status (mark file-id)))))
-    (t/is (= 2 @probes))
-    (t/is (nil? (:deleted-at (get-media id))))
-    (t/is (= check (get-pending file-id)))))
-
 (t/deftest the-locked-proof-excludes-another-file-insert-until-commit
-  (let [file-id (create-file 1 (th/create-profile* 1))
-        id      (insert-media file-id)
-        proof   media/get-historical-uses]
-    (with-redefs [media/get-historical-uses (fn [cfg ids]
-                                              (t/is (= "55P03" (probe-insert-lock)))
-                                              (proof cfg ids))]
+  (let [file-id    (create-file 1 (th/create-profile* 1))
+        id         (insert-media file-id)
+        lock-scope media/with-locked-scope]
+    (with-redefs [media/with-locked-scope
+                  (fn [cfg source f]
+                    (t/is (nil? (probe-insert-lock)))
+                    (lock-scope cfg source
+                                (fn [locked-cfg file]
+                                  (t/is (identical? (::db/conn cfg) (::db/conn locked-cfg)))
+                                  (t/is (= "55P03" (probe-insert-lock)))
+                                  (f locked-cfg file))))]
       (t/is (= 1 (:marked (mark file-id)))))
     (t/is (some? (:deleted-at (get-media id))))
     (t/is (nil? (probe-insert-lock)))))
 
-(t/deftest a-new-media-signal-with-the-same-due-date-supersedes-an-observed-check
-  (let [file-id     (create-file 1 (th/create-profile* 1))
-        [young old] (insert-ordered-media file-id 2)
-        due         (ct/in-past "1h")
-        read        media/read-main]
-    (th/db-update! :file-media-object {:created-at (ct/now)} {:id young})
-    (th/db-update! :file-gc-pending {:next-attempt-at due} {:file-id file-id :gc "media"})
-    (with-redefs-fn
-      {#'marker/mark-limit 1}
-      (fn []
-        (t/is (= "more" (:status (mark file-id))))
-        (t/is (every? some? (vals (get-progress file-id))))
-        (let [previous-due (:next-attempt-at (get-pending file-id))]
-          (with-redefs [media/read-main (fn [cfg id]
-                                          (let [source (read cfg id)]
-                                            (db/tx-run! th/*system* pending/register-media id)
-                                            source))]
-            (t/is (= "superseded" (:status (mark file-id)))))
-          (t/is (= previous-due (:next-attempt-at (get-pending file-id))))
-          (t/is (every? nil? (vals (get-progress file-id)))))))
-    (t/is (nil? (:deleted-at (get-media old))))))
-
-(t/deftest a-full-page-of-used-and-dated-rows-advances-by-the-last-raw-id
+(t/deftest a-new-media-signal-with-the-same-due-date-rolls-back-speculative-marks
   (let [file-id (create-file 1 (th/create-profile* 1))
-        [live historical dated & unused] (insert-ordered-media file-id 6)
-        revision (insert-revision file-id historical)]
-    (write-main file-id {:pages-index {} :media {live {:id live}}})
-    (th/db-update! :file-media-object {:deleted-at (ct/in-past "1h")} {:id dated})
-    (th/run-task! :index-file-data-refs {:file-id file-id :file-data-id revision})
-    (let [date (:deleted-at (get-media dated))]
-      (with-redefs-fn
-        {#'marker/mark-limit 3}
+        id      (insert-media file-id)]
+    (th/db-update! :file-gc-pending {:next-attempt-at (ct/in-past "1h")} {:file-id file-id :gc "media"})
+    (let [check      (get-pending file-id)
+          original   (get-pending-version file-id)
+          superseded (volatile! nil)]
+      (with-speculative-mark id
+        (fn [_ lock-scope]
+          (db/tx-run! th/*system* pending/register-media file-id)
+          (vreset! superseded (get-pending-version file-id))
+          (lock-scope))
+        #(t/is (= "superseded" (:status (mark file-id)))))
+      (t/is (not= original @superseded))
+      (t/is (= @superseded (get-pending-version file-id)))
+      (t/is (= check (get-pending file-id)))
+      (t/is (nil? (:deleted-at (get-media id)))))))
+
+(t/deftest a-project-trashed-before-the-final-lock-rolls-back-speculative-marks
+  (let [profile    (th/create-profile* 1)
+        project-id (:default-project-id profile)
+        file-id    (create-file 1 profile)
+        id         (insert-media file-id)
+        check      (get-pending file-id)]
+    (with-speculative-mark id
+      (fn [_ lock-scope]
+        (th/db-update! :project {:deleted-at (ct/in-future "1h")} {:id project-id})
+        (lock-scope))
+      #(t/is (= "scope-or-version-changed" (:status (mark file-id)))))
+    (t/is (nil? (:deleted-at (get-media id))))
+    (t/is (= check (get-pending file-id)))))
+
+(t/deftest a-file-that-becomes-recent-before-the-final-lock-rolls-back-speculative-marks
+  (let [file-id (create-file 1 (th/create-profile* 1))
+        id      (insert-media file-id)
+        check   (get-pending file-id)]
+    (with-speculative-mark id
+      (fn [_ lock-scope]
+        (th/db-update! :file {:modified-at (ct/now)} {:id file-id})
+        (lock-scope))
+      #(t/is (= "recent-edit" (:status (mark file-id)))))
+    (t/is (nil? (:deleted-at (get-media id))))
+    (t/is (= check (get-pending file-id)))))
+
+(t/deftest an-aborted-attempt-rolls-back-speculative-marks
+  (let [file-id (create-file 1 (th/create-profile* 1))
+        id      (insert-media file-id)
+        check   (get-pending file-id)
+        params  {:file-id file-id}
+        job-id  (jobs/submit th/*system* {::jobs/name :file-media-gc ::jobs/params params})]
+    (t/is (= job-id (:id (th/claim-job th/*system* job-id))))
+    (binding [cf/flags (conj cf/flags :file-media-gc :file-media-gc-mark)]
+      (with-speculative-mark id
+        (fn [_ lock-scope]
+          (th/db-update! :job {:status "aborted"} {:id job-id})
+          (lock-scope))
         (fn []
-          (t/is (= {:status "more" :candidates 0 :marked 0} (mark file-id)))
-          (t/is (= dated (:media-after-id (get-pending file-id))))
-          (t/is (every? #(nil? (:deleted-at (get-media %))) unused))
-          (t/is (= {:status "more" :candidates 3 :marked 3} (mark file-id)))
-          (t/is (= (last unused) (:media-after-id (get-pending file-id))))
-          (t/is (= {:status "checked" :candidates 0 :marked 0} (mark file-id)))))
-      (t/is (nil? (:deleted-at (get-media live))))
-      (t/is (nil? (:deleted-at (get-media historical))))
-      (t/is (= date (:deleted-at (get-media dated))))
-      (t/is (every? #(some? (:deleted-at (get-media %))) unused))
-      (t/is (nil? (get-pending file-id))))))
+          (let [failure (ex/try! (th/run-claimed-handler th/*system* job-id params))]
+            (t/is (= :interrupt (:type (ex-data failure))))))))
+    (t/is (nil? (:deleted-at (get-media id))))
+    (t/is (= check (get-pending file-id)))))
 
-(t/deftest the-last-page-keeps-the-earliest-young-deadline-from-an-earlier-page
+(t/deftest a-busy-file-table-rolls-back-speculative-marks-without-waiting
   (let [file-id (create-file 1 (th/create-profile* 1))
-        [young old later] (insert-ordered-media file-id 3)
-        now     (th/get-db-time)
-        created (ct/minus now (ct/duration "47h"))
-        delay   (ct/duration "48h")]
-    (th/db-update! :file-media-object {:created-at created} {:id young})
-    (th/db-update! :file-media-object {:created-at now} {:id later})
-    (with-redefs-fn
-      {#'marker/mark-limit 2 #'cf/get-file-clean-delay (constantly delay)}
+        id      (insert-media file-id)
+        check   (get-pending file-id)
+        version (get-pending-version file-id)]
+    (with-speculative-mark id
+      (fn [cfg lock-scope]
+        ;; Fail with a different SQLSTATE if the final lock waits instead of using NOWAIT.
+        (db/exec-one! cfg ["SET LOCAL lock_timeout = 0"])
+        (db/exec-one! cfg ["SET LOCAL statement_timeout = '3s'"])
+        (db/tx-run! th/*system*
+                    (fn [other]
+                      (db/exec-one! other ["LOCK TABLE file IN ROW EXCLUSIVE MODE"])
+                      (lock-scope))))
       (fn []
-        (binding [ct/*clock* (ct/fixed-clock now)]
-          (t/is (= {:status "more" :candidates 1 :marked 1} (mark file-id))))
-        (t/is (= old (:media-after-id (get-pending file-id))))
-        (binding [ct/*clock* (ct/fixed-clock (ct/plus now (ct/duration "72h")))]
-          (t/is (= {:status "checked" :candidates 0 :marked 0} (mark file-id))))))
-    (t/is (some? (:deleted-at (get-media old))))
-    (t/is (nil? (:deleted-at (get-media young))))
-    (t/is (nil? (:deleted-at (get-media later))))
-    (t/is (= (ct/plus created delay) (:next-attempt-at (get-pending file-id))))
-    (t/is (every? nil? (vals (get-progress file-id))))))
+        (let [failure (ex/try! (mark file-id))]
+          (t/is (instance? SQLException failure))
+          (when (instance? SQLException failure)
+            (t/is (some #(and (instance? SQLException %)
+                              (= "55P03" (.getSQLState ^SQLException %)))
+                        (take-while some? (iterate ex-cause failure))))))))
+    (t/is (nil? (:deleted-at (get-media id))))
+    (t/is (= check (get-pending file-id)))
+    (t/is (= version (get-pending-version file-id)))))
 
-(t/deftest rewriting-main-at-the-same-revision-restarts-before-the-old-cursor
-  (let [file-id (create-file 1 (th/create-profile* 1))
-        [first-id second-id] (insert-ordered-media file-id 2)
-        revn    (:revn (th/db-get :file {:id file-id}))]
-    (write-main file-id {:pages-index {} :media {first-id {:id first-id}}})
-    (with-redefs-fn
-      {#'marker/mark-limit 1}
-      (fn []
-        (t/is (= {:status "more" :candidates 0 :marked 0} (mark file-id)))
-        (t/is (= first-id (:media-after-id (get-pending file-id))))
-        (write-main file-id {:pages-index {}})
-        (t/is (= revn (:revn (th/db-get :file {:id file-id}))))
-        (t/is (= {:status "more" :candidates 1 :marked 1} (mark file-id)))
-        (t/is (some? (:deleted-at (get-media first-id))))
-        (t/is (nil? (:deleted-at (get-media second-id))))))))
-
-(t/deftest a-different-clean-delay-restarts-with-a-fresh-cutoff
-  (let [file-id (create-file 1 (th/create-profile* 1))
-        [first-id second-id] (insert-ordered-media file-id 2)]
-    (th/db-update! :file-media-object {:created-at (ct/in-past "36h")} {:id first-id})
-    (with-redefs-fn
-      {#'marker/mark-limit 1}
-      (fn []
-        (with-redefs [cf/get-file-clean-delay (constantly (ct/duration "48h"))]
-          (t/is (= {:status "more" :candidates 0 :marked 0} (mark file-id))))
-        (t/is (some? (:media-young-deadline (get-pending file-id))))
-        (with-redefs [cf/get-file-clean-delay (constantly (ct/duration "24h"))]
-          (t/is (= {:status "more" :candidates 1 :marked 1} (mark file-id))))
-        (t/is (nil? (:media-young-deadline (get-pending file-id))))
-        (t/is (some? (:deleted-at (get-media first-id))))
-        (t/is (nil? (:deleted-at (get-media second-id))))))))
-
-(t/deftest a-later-page-needs-current-history-coverage
-  (let [file-id (create-file 1 (th/create-profile* 1))
-        [first-id second-id] (insert-ordered-media file-id 2)]
-    (with-redefs-fn
-      {#'marker/mark-limit 1}
-      (fn []
-        (t/is (= 1 (:marked (mark file-id))))
-        (t/is (= first-id (:media-after-id (get-pending file-id))))
-        (let [check    (get-pending file-id)
-              revision (insert-revision file-id second-id)]
-          (t/is (= "incomplete-history" (:status (mark file-id))))
-          (t/is (= check (get-pending file-id)))
-          (t/is (nil? (:deleted-at (get-media second-id))))
-          (th/run-task! :index-file-data-refs {:file-id file-id :file-data-id revision})
-          (t/is (= {:status "more" :candidates 0 :marked 0} (mark file-id)))
-          (t/is (= second-id (:media-after-id (get-pending file-id))))
-          (t/is (= "checked" (:status (mark file-id))))
-          (t/is (nil? (get-pending file-id)))
-          (t/is (nil? (:deleted-at (get-media second-id)))))))))
-
-(t/deftest diagnostics-do-not-consume-a-page-needed-by-marking
-  (let [file-id (create-file 1 (th/create-profile* 1))
-        [first-id second-id] (insert-ordered-media file-id 2)]
-    (with-redefs-fn
-      {#'marker/mark-limit 1}
-      (fn []
-        (t/is (= 1 (:marked (mark file-id))))
-        (t/is (= first-id (:media-after-id (get-pending file-id))))
-        (let [check (get-pending file-id)]
-          (binding [cf/flags (-> cf/flags (disj :file-media-gc-mark) (conj :file-media-gc))]
-            (t/is (= {:status "diagnostic" :candidates 1 :marked 0}
-                     (th/run-task! :file-media-gc {:file-id file-id}))))
-          (t/is (= check (get-pending file-id)))
-          (t/is (nil? (:deleted-at (get-media second-id))))
-          (t/is (= 1 (:marked (mark file-id))))
-          (t/is (some? (:deleted-at (get-media second-id)))))))))
-
-(t/deftest a-rolled-back-page-keeps-the-previous-cursor-and-young-deadline
-  (let [file-id (create-file 1 (th/create-profile* 1))
-        [young old] (insert-ordered-media file-id 2)
-        update  db/update!]
-    (th/db-update! :file-media-object {:created-at (ct/now)} {:id young})
-    (with-redefs-fn
-      {#'marker/mark-limit 1}
-      (fn []
-        (t/is (= "more" (:status (mark file-id))))
-        (let [check (get-pending file-id)]
-          (t/is (= young (:media-after-id check)))
-          (t/is (some? (:media-young-deadline check)))
-          (with-redefs [db/update! (fn [cfg table params where & opts]
-                                     (let [result (apply update cfg table params where opts)]
-                                       (when (= :file-gc-pending table)
-                                         (throw (ex-info "page rollback" {})))
-                                       result))]
-            (t/is (thrown-with-msg? clojure.lang.ExceptionInfo #"page rollback" (mark file-id))))
-          (t/is (= check (get-pending file-id)))
-          (t/is (nil? (:deleted-at (get-media old))))
-          (t/is (= 1 (:marked (mark file-id)))))))))
+(t/deftest a-snapshot-of-unchanged-main-does-not-invalidate-speculative-marks
+  (let [profile  (th/create-profile* 1)
+        file-id  (create-file 1 profile)
+        used     (insert-media file-id)
+        unused   (insert-media file-id)
+        {:keys [data]} (bfc/get-file th/*system* file-id :migrate? false)
+        snapshot (volatile! nil)]
+    (write-main file-id (assoc-in data [:media used]
+                                  {:id used :name "Protected image" :width 1 :height 1 :mtype "image/png"}))
+    (let [version (get-payload-version file-id file-id)]
+      (with-speculative-mark unused
+        (fn [_ lock-scope]
+          (let [out (th/command! {::th/type :create-file-snapshot
+                                  ::rpc/profile-id (:id profile)
+                                  :file-id file-id
+                                  :label "During media GC"})]
+            (t/is (nil? (:error out)))
+            (vreset! snapshot (:result out))
+            (t/is (= :created (:snapshot-result @snapshot))))
+          (lock-scope))
+        #(t/is (= {:status "checked" :candidates 1 :marked 1} (mark file-id))))
+      (t/is (= version (get-payload-version file-id file-id))))
+    (let [params {:file-id file-id :file-data-id (:id @snapshot)}]
+      (t/is (true? (:indexed (th/run-task! :index-file-data-refs params))))
+      (let [coverage (th/db-get :file-data-refs params)]
+        (t/is (true? (:media-complete coverage)))
+        (t/is (= [used] (db/pgarray->vector (:media-ids coverage))))))
+    (t/is (nil? (:deleted-at (get-media used))))
+    (t/is (some? (:deleted-at (get-media unused))))
+    (t/is (nil? (get-pending file-id)))))
 
 (t/deftest a-missing-main-fragment-cannot-authorize-a-mark
   (let [file-id (create-file 1 (th/create-profile* 1))
@@ -385,11 +491,6 @@
 (defn- legacy-fills
   [id]
   [{:fills [{:fill-image {:id id :width 1 :height 1 :mtype "image/png"}}]}])
-
-(defn- get-payload-version
-  [file-id id]
-  (th/db-exec-one! ["SELECT xmin::text AS row_xid, ctid::text AS row_tid
-                      FROM file_data WHERE file_id = ? AND id = ?" file-id id]))
 
 (t/deftest legacy-fills-in-main-keep-their-media-without-rewriting-the-source
   (let [file-id       (create-file 1 (th/create-profile* 1))
