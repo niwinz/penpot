@@ -958,7 +958,9 @@
     (db/exec-one! cfg ["SET CONSTRAINTS ALL DEFERRED"])))
 
 (defn process-file
-  [cfg {:keys [id] :as file}]
+  "Relink file and library references. Duplication supplies its own file-local
+   media IDs and skips remapping the catalog and colors with the import index."
+  [cfg {:keys [id] :as file} & {:keys [media-relinked]}]
   ;; The libraries are lazy now; a migration that walks them needs a
   ;; fragment loader bound, and the pointers resolve with their own file id.
   (fdata/with-pointers cfg
@@ -969,11 +971,12 @@
                               (assoc :id id)
                               (dissoc :recent-colors))))
           (update :data (fn [fdata]
-                          (-> fdata
-                              (update :pages-index relink-shapes)
-                              (update :components relink-shapes)
-                              (update :media relink-media)
-                              (update :colors relink-colors)
+                          (-> (cond-> (-> fdata
+                                          (update :pages-index relink-shapes)
+                                          (update :components relink-shapes))
+                                (not media-relinked)
+                                (-> (update :media relink-media)
+                                    (update :colors relink-colors)))
                               (d/without-nils))))
           (fmg/migrate-file libs)
 

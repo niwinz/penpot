@@ -477,6 +477,14 @@ msgstr "Duplicar"
 msgid "dashboard.duplicate-multi"
 msgstr "Duplicar %s archivos"
 
+#: src/app/main/data/dashboard.cljs
+msgid "dashboard.duplicate-media-unavailable"
+msgstr "No se han podido duplicar estos archivos porque algunas imágenes no están disponibles: %s."
+
+#: src/app/main/data/dashboard.cljs
+msgid "dashboard.duplicate-project-media-unavailable"
+msgstr "No se ha podido duplicar este proyecto porque algunas imágenes no están disponibles."
+
 #: src/app/main/data/dashboard.cljs:573
 msgid "dashboard.duplicate-unsaved-changes"
 msgid_plural "dashboard.duplicate-unsaved-changes"
@@ -6862,6 +6870,10 @@ msgstr "Imagen copiada al portapapeles"
 #: src/app/main/data/workspace/clipboard.cljs:1272
 msgid "workspace.clipboard.image-copy-failed"
 msgstr "Error al copiar la imagen"
+
+#: src/app/main/data/workspace/clipboard.cljs
+msgid "workspace.clipboard.paste-images-failed"
+msgstr "No se ha pegado nada porque no se pudieron copiar algunas imágenes."
 
 #: src/app/main/ui/workspace/colorpicker.cljs:447
 msgid "workspace.colorpicker.color-picker"

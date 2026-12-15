@@ -467,6 +467,14 @@ msgstr "Duplicate"
 msgid "dashboard.duplicate-multi"
 msgstr "Duplicate %s files"
 
+#: src/app/main/data/dashboard.cljs
+msgid "dashboard.duplicate-media-unavailable"
+msgstr "These files could not be duplicated because some images are unavailable: %s."
+
+#: src/app/main/data/dashboard.cljs
+msgid "dashboard.duplicate-project-media-unavailable"
+msgstr "This project could not be duplicated because some images are unavailable."
+
 #: src/app/main/data/dashboard.cljs:573
 msgid "dashboard.duplicate-unsaved-changes"
 msgid_plural "dashboard.duplicate-unsaved-changes"
@@ -6788,6 +6796,10 @@ msgstr "Image copied to the clipboard"
 #: src/app/main/data/workspace/clipboard.cljs:1272
 msgid "workspace.clipboard.image-copy-failed"
 msgstr "Error copying image"
+
+#: src/app/main/data/workspace/clipboard.cljs
+msgid "workspace.clipboard.paste-images-failed"
+msgstr "Nothing was pasted because some images could not be copied."
 
 #: src/app/main/ui/workspace/colorpicker.cljs:447
 msgid "workspace.colorpicker.color-picker"

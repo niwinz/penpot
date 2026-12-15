@@ -54,17 +54,24 @@
      FROM project AS p
      JOIN team AS t ON t.id = p.team_id
     WHERE p.id = ?
-      AND p.deleted_at IS NULL
-      AND t.deleted_at IS NULL")
+       AND p.deleted_at IS NULL
+       AND t.deleted_at IS NULL")
+
+(defn get-live-project-path
+  "Read the live path without locking it. A writer must lock and revalidate it."
+  [conn project-id]
+  (or (db/exec-one! conn [sql:get-live-project-path project-id])
+      (raise-not-found)))
 
 (defn lock-live-project-path
   "Return the live project path and hold locks until the transaction ends.
-   Select write modes for any rows the caller will update."
+   Use :freeze-files to also exclude foreign-key locks for new files."
   ([conn project-id]
    (lock-live-project-path conn project-id :share))
   ([conn project-id mode]
    (let [locks (case mode
                  :share " FOR SHARE OF p, t NOWAIT"
+                 :freeze-files " FOR UPDATE OF p NOWAIT FOR SHARE OF t NOWAIT"
                  :write-project " FOR NO KEY UPDATE OF p NOWAIT FOR SHARE OF t NOWAIT"
                  :write-project-and-team " FOR NO KEY UPDATE OF p, t NOWAIT")]
      (lock-live-path conn sql:get-live-project-path locks project-id))))
@@ -86,8 +93,14 @@
      JOIN project AS p ON p.id = f.project_id
      JOIN team AS t ON t.id = p.team_id
     WHERE f.deleted_at IS NULL
-      AND p.deleted_at IS NULL
-      AND t.deleted_at IS NULL")
+       AND p.deleted_at IS NULL
+       AND t.deleted_at IS NULL")
+
+(defn get-live-file-path
+  "Read the live path without locking it. A writer must lock and revalidate it."
+  [conn file-id]
+  (or (db/exec-one! conn [(str sql:get-live-file-path " AND f.id = ?") file-id])
+      (raise-not-found)))
 
 (defn lock-live-file-path
   "Return the live file's path and hold the selected locks until the caller's

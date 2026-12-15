@@ -17,6 +17,7 @@
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
+   [app.features.file-duplication-media :as dup-media]
    [app.features.file-lifecycle :as lifecycle]
    [app.features.library-purge :as libraries]
    [app.features.project-modified :as project-modified]
@@ -77,54 +78,107 @@
              conn {:file-id file-id :library-file-id libr-id
                    :synced-at (or (:synced-at params) timestamp)})))))))
 
-(defn duplicate-file
-  [{:keys [::db/conn ::bfc/timestamp] :as cfg} {:keys [profile-id file-id name reset-shared-flag] :as params}]
-  (let [{:keys [project-id]} (lifecycle/lock-live-file-path conn file-id)
-        _          (when (uuid? profile-id)
-                     (proj/check-edition-permissions! conn profile-id project-id))
-        ;; Migrate the source in memory: the shared lock cannot be upgraded.
-        file       (bfc/get-file cfg file-id :realize? true :read-only? true)
-        fmeds      (bfc/get-file-media cfg file)
-        file       (-> file
-                       (update :id bfc/lookup-index)
-                       (update :project-id bfc/lookup-index)
-                       (cond-> (string? name)
-                         (assoc :name name))
-                       (cond-> (true? reset-shared-flag)
-                         (assoc :is-shared false)))
+(defn- get-locked-source-path
+  [conn file-id]
+  (try
+    (lifecycle/lock-live-file-path conn file-id)
+    (catch clojure.lang.ExceptionInfo cause
+      (when-not (= :not-found (:type (ex-data cause)))
+        (throw cause)))))
 
-        flibs      (bfc/get-files-rels cfg #{file-id})]
+(defn- can-read-media-owner?
+  [conn profile-id owner]
+  ;; Use the same direct read grant as clone-file-media-object. The
+  ;; connection does not carry the Nitrate organization-owner fallback.
+  (and (uuid? profile-id) (files/has-read-permissions? conn profile-id owner)))
 
-    (vswap! bfc/*state* update :index bfc/update-index fmeds :id)
+(defn- get-duplicate-source
+  [cfg file-id path]
+  ;; Migrate in memory: the preflight must not write and the write
+  ;; transaction must not upgrade its shared source lock.
+  (let [file (bfc/get-file cfg file-id :realize? true :read-only? true
+                           :throw-if-not-exists? false)]
+    (when-not (= path (select-keys file [:project-id :team-id]))
+      (throw (SQLTransientException. "Source file path changed before duplication")))
+    file))
 
-    ;; Process and persist file
-    (let [file (bfc/process-file cfg file)]
-      (bfc/insert-file! cfg file ::db/return-keys false)
+(defn- get-source-references
+  [files]
+  (into {}
+        (map (fn [file] [(:id file) (dup-media/get-reference-ids (:data file))]))
+        files))
 
-      ;; The file profile creation is optional, so when no profile is
-      ;; present (when this function is called from profile less
-      ;; environment: SREPL) we just omit the creation of the relation
-      (when (uuid? profile-id)
-        (db/insert! conn :file-profile-rel
-                    {:file-id (:id file)
-                     :profile-id profile-id
-                     :is-owner true
-                     :is-admin true
-                     :can-edit true}
-                    {::db/return-keys false}))
+(defn- prepare-duplicate
+  [cfg profile-id get-selection]
+  (let [{:keys [plan] :as preflight}
+        (db/run! cfg
+                 (fn [{:keys [::db/conn] :as cfg}]
+                   (let [{:keys [path files]} (get-selection cfg)
+                         references           (get-source-references (map #(get-duplicate-source cfg % path) files))
+                         rows                 (dup-media/get-media-rows cfg references false)]
+                     (dup-media/check-owners (dup-media/get-foreign-owners references rows)
+                                             (partial can-read-media-owner? conn profile-id))
+                     {:path path
+                      :references references
+                      :plan (dup-media/get-object-plan cfg rows false)})))]
+    ;; A physical probe can wait for storage. Do not keep a connection or
+    ;; any file, project or storage locks across it.
+    (assoc preflight :plan (dup-media/probe-objects cfg plan))))
 
-      (vswap! bfc/*state* update :pending-relations (fnil into []) flibs)
+(defn- check-source-selection
+  [{:keys [::db/conn]} {:keys [path references]} files]
+  (when-not (= (set files) (set (keys references)))
+    (throw (SQLTransientException. "Project file selection changed before duplication")))
+  (doseq [file-id (sort files)]
+    (when-not (= (assoc path :file-id file-id) (get-locked-source-path conn file-id))
+      (throw (SQLTransientException. "Source file path changed before duplication")))))
 
-      (doseq [params (sequence (comp
-                                (map #(bfc/remap-id % :id))
-                                (map #(assoc % :created-at timestamp))
-                                (map #(bfc/remap-id % :file-id)))
-                               fmeds)]
-        (db/insert! conn :file-media-object params ::db/return-keys false))
+(defn- index-duplicate-media
+  [{:keys [rows] :as plan}]
+  (assoc plan :media (into {} (map (juxt :id identity)) rows)))
 
-      ;; The storage pointer of the source file is internal bookkeeping: the
-      ;; new file does not inherit it, and it never leaves the backend.
-      (bfc/file->response file))))
+(defn- get-locked-duplicate-plan
+  [{:keys [::db/conn] :as cfg} {:keys [references plan]} files]
+  (let [current (get-source-references files)]
+    (when-not (= references current)
+      (throw (SQLTransientException. "Source image references changed before duplication")))
+    (let [rows    (dup-media/get-media-rows cfg current true)
+          checked (dup-media/revalidate-plan plan (dup-media/get-object-plan cfg rows true))]
+      (dup-media/check-owners (dup-media/get-foreign-owners current rows)
+                              #(get-locked-source-path conn %))
+      (index-duplicate-media checked))))
+
+(defn- duplicate-file
+  [{:keys [::db/conn ::bfc/timestamp] :as cfg}
+   {:keys [profile-id name reset-shared-flag]} {:keys [id] :as source} refs plan]
+  (let [owners      (dup-media/get-foreign-owners {id refs} (vals (select-keys (:media plan) refs)))
+        _           (dup-media/check-owners owners (partial can-read-media-owner? conn profile-id))
+        flibs       (bfc/get-files-rels cfg #{id})
+        file        (cond-> (-> source
+                                (update :id bfc/lookup-index)
+                                (update :project-id bfc/lookup-index))
+                      (string? name) (assoc :name name)
+                      reset-shared-flag (assoc :is-shared false))
+        [file rows] (dup-media/prepare-copy file timestamp plan refs)
+        file        (bfc/process-file cfg file :media-relinked true)]
+    (bfc/insert-file! cfg file ::db/return-keys false)
+
+    ;; SREPL has no authenticated profile and does not create a file role.
+    (when (uuid? profile-id)
+      (db/insert! conn :file-profile-rel
+                  {:file-id (:id file)
+                   :profile-id profile-id
+                   :is-owner true
+                   :is-admin true
+                   :can-edit true}
+                  {::db/return-keys false}))
+
+    (vswap! bfc/*state* update :pending-relations (fnil into []) flibs)
+    (doseq [row rows]
+      (db/insert! conn :file-media-object row ::db/return-keys false))
+
+    ;; The new file does not inherit the source's storage pointer.
+    (bfc/file->response file)))
 
 (def ^:private
   schema:duplicate-file
@@ -138,26 +192,31 @@
    ::webhooks/event? true
    ::sm/params schema:duplicate-file}
   [cfg {:keys [::rpc/profile-id file-id] :as params}]
-  (db/tx-run! cfg (fn [{:keys [::db/conn] :as cfg}]
-                    (db/exec-one! conn ["SET CONSTRAINTS ALL DEFERRED"])
-
-                    (binding [bfc/*state* (volatile! {:index {file-id (uuid/next)}})]
-                      (let [cfg (assoc cfg ::bfc/timestamp (ct/now))
-                            file (duplicate-file cfg
-                                                 (-> params
-                                                     (assoc :profile-id profile-id)
-                                                     (assoc :reset-shared-flag true)))]
-                        (duplicate-file-relations cfg)
-                        (-> file
-                            ;; Clients only need the metadata, don't send the full file contents.
-                            (dissoc :data)))))))
+  (let [preflight (prepare-duplicate
+                   cfg profile-id
+                   (fn [{:keys [::db/conn]}]
+                     (let [path (lifecycle/get-live-file-path conn file-id)]
+                       (proj/check-edition-permissions! conn profile-id (:project-id path))
+                       {:path (dissoc path :file-id) :files [file-id]})))]
+    (db/tx-run! cfg
+                (fn [{:keys [::db/conn] :as cfg}]
+                  (check-source-selection cfg preflight [file-id])
+                  (proj/check-edition-permissions! conn profile-id (get-in preflight [:path :project-id]))
+                  (db/exec-one! conn ["SET CONSTRAINTS ALL DEFERRED"])
+                  (binding [bfc/*state* (volatile! {:index {file-id (uuid/next)}})]
+                    (let [cfg    (assoc cfg ::bfc/timestamp (ct/now))
+                          source (get-duplicate-source cfg file-id (:path preflight))
+                          plan   (get-locked-duplicate-plan cfg preflight [source])
+                          params (assoc params :profile-id profile-id :reset-shared-flag true)
+                          file   (duplicate-file cfg params source (get-in preflight [:references file-id]) plan)]
+                      (duplicate-file-relations cfg)
+                      (dissoc file :data)))))))
 
 ;; --- COMMAND: Duplicate Project
 
-(defn duplicate-project
-  [{:keys [::db/conn ::bfc/timestamp] :as cfg} {:keys [profile-id project-id name] :as params}]
-  (let [{:keys [team-id]} (lifecycle/lock-live-project-path conn project-id)]
-    (teams/check-edition-permissions! conn profile-id team-id))
+(defn- duplicate-project
+  [{:keys [::db/conn ::bfc/timestamp] :as cfg} {:keys [profile-id project-id name] :as params}
+   files references plan]
   (binding [bfc/*state* (volatile! {:index {project-id (uuid/next)}})]
     (let [project (-> (db/get-by-id conn :project project-id)
                       (assoc :created-at timestamp)
@@ -165,22 +224,12 @@
                       (assoc :is-pinned false)
                       (update :id bfc/lookup-index)
                       (cond-> (string? name)
-                        (assoc :name name)))
+                        (assoc :name name)))]
 
-          files   (bfc/get-project-files cfg project-id)]
-
-      ;; Update index with the project files and the project-id
-      (vswap! bfc/*state* update :index bfc/update-index files)
-
-
-      ;; create the duplicated project and assign the current profile as
-      ;; a project owner
+      ;; Allocate every file ID before any library links are relinked.
+      (vswap! bfc/*state* update :index bfc/update-index files :id)
       (let [project (teams/create-project conn project)]
-        ;; The project profile creation is optional, so when no profile is
-        ;; present (when this function is called from profile less
-        ;; environment: SREPL) we just omit the creation of the relation
-        (when (uuid? profile-id)
-          (teams/create-project-role conn profile-id (:id project) :owner))
+        (teams/create-project-role conn profile-id (:id project) :owner)
 
         ;; The new entities are created by internal calls, so they carry no
         ;; event of their own; emit one per entity for a local projection.
@@ -191,12 +240,8 @@
                                     :created-at (:created-at project)
                                     :modified-at (:modified-at project)})
 
-        (doseq [file-id files]
-          (let [params (-> params
-                           (dissoc :name)
-                           (assoc :file-id file-id)
-                           (assoc :reset-shared-flag false))
-                file   (duplicate-file cfg params)]
+        (doseq [source files]
+          (let [file (duplicate-file cfg {:profile-id profile-id} source (get references (:id source)) plan)]
             (audit/submit-create-event cfg params "create-file"
                                        {:id (:id file)
                                         :project-id (:project-id file)
@@ -220,12 +265,32 @@
   {::doc/added "1.16"
    ::webhooks/event? true
    ::sm/params schema:duplicate-project}
-  [cfg {:keys [::rpc/profile-id] :as params}]
-  (db/tx-run! cfg (fn [cfg]
-                    ;; Defer all constraints
-                    (db/exec-one! cfg ["SET CONSTRAINTS ALL DEFERRED"])
-                    (-> (assoc cfg ::bfc/timestamp (ct/now))
-                        (duplicate-project (assoc params :profile-id profile-id))))))
+  [cfg {:keys [::rpc/profile-id project-id] :as params}]
+  (let [preflight (prepare-duplicate
+                   cfg profile-id
+                   (fn [{:keys [::db/conn] :as cfg}]
+                     (let [path  (lifecycle/get-live-project-path conn project-id)
+                           files (bfc/get-project-files cfg project-id)]
+                       (teams/check-edition-permissions! conn profile-id (:team-id path))
+                       (when (seq files)
+                         (proj/check-edition-permissions! conn profile-id project-id))
+                       {:path path :files files})))]
+    (db/tx-run! cfg
+                (fn [{:keys [::db/conn] :as cfg}]
+                  (let [path (lifecycle/lock-live-project-path conn project-id :freeze-files)]
+                    (when-not (= path (:path preflight))
+                      (throw (SQLTransientException. "Source project path changed before duplication")))
+                    (teams/check-edition-permissions! conn profile-id (:team-id path))
+                    (let [files (bfc/get-project-files cfg project-id)]
+                      (check-source-selection cfg preflight files)
+                      (when (seq files)
+                        (proj/check-edition-permissions! conn profile-id project-id))
+                      (db/exec-one! cfg ["SET CONSTRAINTS ALL DEFERRED"])
+                      (let [files (mapv #(get-duplicate-source cfg % path) files)
+                            plan  (get-locked-duplicate-plan cfg preflight files)
+                            cfg   (assoc cfg ::bfc/timestamp (ct/now))]
+                        (duplicate-project cfg (assoc params :profile-id profile-id)
+                                           files (:references preflight) plan))))))))
 
 (defn duplicate-team
   [{:keys [::db/conn ::bfc/timestamp] :as cfg} & {:keys [profile-id team-id name] :as params}]
@@ -238,29 +303,45 @@
     (teams/check-read-permissions! cfg profile-id team-id))
 
   (binding [bfc/*state* (volatile! {:index {team-id (uuid/next)}})]
-    (let [projs (bfc/get-team-projects cfg team-id)
-          _     (doseq [project-id (sort projs)]
-                  (let [path (lifecycle/lock-live-project-path conn project-id)]
-                    (when (not= team-id (:team-id path))
-                      (throw (SQLTransientException. "Project moved during team duplication")))))
-          files (into #{} (mapcat #(bfc/get-project-files cfg %)) projs)
-          frels (bfc/get-files-rels cfg files)
+    (let [projs      (bfc/get-team-projects cfg team-id)
+          _          (doseq [project-id (sort projs)]
+                       (let [path (lifecycle/lock-live-project-path conn project-id)]
+                         (when (not= team-id (:team-id path))
+                           (throw (SQLTransientException. "Project moved during team duplication")))))
+          file-paths (into {} (mapcat (fn [project-id]
+                                        (map #(vector % {:project-id project-id :team-id team-id})
+                                             (bfc/get-project-files cfg project-id)))) projs)
+          _          (doseq [[file-id path] (sort-by key file-paths)]
+                       (when-not (= (assoc path :file-id file-id) (get-locked-source-path conn file-id))
+                         (throw (SQLTransientException. "File moved during team duplication")))
+                       (when (uuid? profile-id)
+                         (proj/check-edition-permissions! conn profile-id (:project-id path))))
+          files      (mapv (fn [[id path]] (get-duplicate-source cfg id path)) file-paths)
+          references (get-source-references files)
+          rows       (dup-media/get-media-rows cfg references true)
+          _          (dup-media/check-owners (dup-media/get-foreign-owners references rows)
+                                             #(and (can-read-media-owner? conn profile-id %)
+                                                   (get-locked-source-path conn %)
+                                                   (can-read-media-owner? conn profile-id %)))
+          plan       (->> (dup-media/get-object-plan cfg rows true)
+                          (dup-media/probe-objects cfg)
+                          (index-duplicate-media))
+          frels      (bfc/get-files-rels cfg (set (keys file-paths)))
 
-          team  (-> (db/get-by-id conn :team team-id)
-                    (assoc :created-at timestamp)
-                    (assoc :modified-at timestamp)
-                    (update :id bfc/lookup-index)
-                    (cond-> (string? name)
-                      (assoc :name name)))
+          team       (-> (db/get-by-id conn :team team-id)
+                         (assoc :created-at timestamp)
+                         (assoc :modified-at timestamp)
+                         (update :id bfc/lookup-index)
+                         (cond-> (string? name)
+                           (assoc :name name)))
 
-          fonts (db/query conn :team-font-variant
-                          {:team-id team-id})]
+          fonts      (db/query conn :team-font-variant {:team-id team-id})]
 
       (vswap! bfc/*state* update :index
               (fn [index]
                 (-> index
                     (bfc/update-index projs)
-                    (bfc/update-index files)
+                    (bfc/update-index files :id)
                     (bfc/update-index fonts :id))))
 
       ;; FIXME: disallow clone default team
@@ -305,12 +386,8 @@
           (when (uuid? profile-id)
             (teams/create-project-role conn profile-id (:id project) :owner))))
 
-      (doseq [file-id files]
-        (let [params (-> params
-                         (dissoc :name)
-                         (assoc :file-id file-id)
-                         (assoc :reset-shared-flag false))]
-          (duplicate-file cfg params)))
+      (doseq [source files]
+        (duplicate-file cfg {:profile-id profile-id} source (get references (:id source)) plan))
 
       (duplicate-file-relations cfg)
       team)))

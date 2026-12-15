@@ -310,8 +310,7 @@
     ptk/WatchEvent
     (watch [_ state _]
       (let [{:keys [on-success on-error]
-             :or {on-success identity
-                  on-error rx/throw}} (meta params)
+             :or {on-success identity}} (meta params)
             projects (get state :projects)
             unames (cfh/get-used-names projects)
             suffix-fn (fn [copy-count]
@@ -324,7 +323,12 @@
              (rx/mapcat project-with-file-count)
              (rx/tap on-success)
              (rx/map project-duplicated)
-             (rx/catch on-error))))))
+             (rx/catch (fn [cause]
+                         (if (= :duplicate-media-unavailable (:code (ex-data cause)))
+                           (rx/concat
+                            (rx/of (ntf/warn (tr "dashboard.duplicate-project-media-unavailable")))
+                            (if on-error (on-error cause) (rx/empty)))
+                           ((or on-error rx/throw) cause)))))))))
 
 (defn move-project
   [{:keys [id team-id] :as params}]
@@ -577,15 +581,14 @@
     (ntf/success (tr "dashboard.success-duplicate-file" (i18n/c n)))))
 
 (defn- copy-files
-  "Copies `files` on the server, then tells the user. A copy that fails
-  ends the stream with its error, so nothing is told."
+  "Copy each file on the server. Report unavailable images without
+  canceling other copies. Propagate other failures as before."
   [files]
   (ptk/reify ::copy-files
     ptk/WatchEvent
     (watch [_ state _]
-      (let [file-ids  (into #{} (map :id) files)
-            ;; The copies hold the server's data, so what is unsaved now is missing
-            unsaved   (dps/unsaved-changes? state file-ids)
+      (let [copied    (volatile! #{})
+            failed    (volatile! [])
             unames    (cfh/get-used-names (get state :files))
             suffix-fn (fn [copy-count]
                         (str/concat " "
@@ -598,8 +601,30 @@
                (fn [{:keys [id name]}]
                  (let [new-name (cfh/generate-unique-name name unames :suffix-fn suffix-fn)]
                    (->> (rp/cmd! :duplicate-file {:file-id id :name new-name})
-                        (rx/map file-created))))))
-         (rx/of (notify-duplicated (count files) unsaved)))))))
+                        (rx/tap (fn [_] (vswap! copied conj id)))
+                        (rx/map file-created)
+                        (rx/catch (fn [cause]
+                                    (if (= :duplicate-media-unavailable (:code (ex-data cause)))
+                                      (do (vswap! failed conj name)
+                                          (rx/empty))
+                                      (rx/throw cause)))))))))
+         (rx/defer
+          (fn []
+            (let [n       (count @copied)
+                  unsaved (dps/unsaved-changes? state @copied)]
+              (cond
+                (seq @failed)
+                (let [message (tr "dashboard.duplicate-media-unavailable" (str/join ", " @failed))]
+                  (rx/of (ntf/warn (if unsaved
+                                     (str message " " (tr "dashboard.duplicate-unsaved-changes" (i18n/c n)))
+                                     message)
+                                   {:timeout 8000})))
+
+                (pos? n)
+                (rx/of (notify-duplicated n unsaved))
+
+                :else
+                (rx/empty))))))))))
 
 (defn duplicate-files
   "Sends the pending changes of `files`, copies them and tells the user

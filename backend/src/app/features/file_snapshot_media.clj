@@ -12,14 +12,8 @@
    [app.db :as db]
    [app.features.fdata :as fdata]
    [app.features.file-change-media-refs :as media-refs]
-   [app.features.file-lifecycle :as lifecycle]
-   [app.storage :as sto]
-   [app.storage.impl :as stimpl]
-   [app.util.pointer-map :as pmap]
-   [datoteka.io :as io])
-  (:import
-   java.io.InputStream
-   java.nio.file.NoSuchFileException))
+   [app.features.file-media-availability :as availability]
+   [app.util.pointer-map :as pmap]))
 
 (defn- reject-unavailable-media
   []
@@ -51,70 +45,14 @@
       (reject-unavailable-media)))
   (media-refs/get-snapshot-media-ids data identity))
 
-(def ^:private sql:get-media
-  "SELECT id, file_id, media_id, thumbnail_id, is_local, name, width, height, mtype
-     FROM file_media_object
-    WHERE id = ANY(?::uuid[]) AND deleted_at IS NULL
-    ORDER BY id")
-
-(def ^:private sql:get-objects
-  "SELECT id, backend, size, created_at
-     FROM storage_object
-    WHERE id = ANY(?::uuid[]) AND deleted_at IS NULL AND status = 'valid'
-    ORDER BY id")
-
-(defn- get-rows
-  [cfg sql ids lock]
-  (if (empty? ids)
-    []
-    (let [conn  (db/get-connection cfg)
-          query [(cond-> sql lock (str " FOR SHARE NOWAIT"))
-                 (db/create-array conn "uuid" ids)]]
-      (if lock
-        (lifecycle/lock-rows db/exec! conn query)
-        (db/exec! conn query)))))
-
 (defn- get-media-plan
   [cfg file-id ids can-read-source? lock]
-  (let [rows (get-rows cfg sql:get-media ids lock)]
-    (when-not (= ids (into #{} (map :id) rows))
-      (reject-unavailable-media))
+  (let [rows (availability/get-media-rows cfg ids lock reject-unavailable-media)]
     (doseq [owner (disj (into #{} (map :file-id) rows) file-id)]
       (when-not (and can-read-source? (can-read-source? cfg owner))
         (reject-unavailable-media)))
-    (let [originals (into #{} (map :media-id) rows)
-          foreign   (remove #(= file-id (:file-id %)) rows)
-          ids       (into originals (keep :thumbnail-id) foreign)
-          objects   (into {} (map (juxt :id identity))
-                          (get-rows cfg sql:get-objects (disj ids nil) lock))]
-      (when-not (every? objects originals)
-        (reject-unavailable-media))
-      {:rows rows :originals originals :objects objects})))
-
-(defn- object-available?
-  [storage row]
-  (let [object  (sto/row->storage-object row)
-        backend (stimpl/resolve-backend storage (:backend object))]
-    (if (= :fs (::sto/type backend))
-      ;; Files.exists may return false when it cannot determine existence.
-      ;; Open and read a byte so access errors are not reported as absence.
-      (try
-        (with-open [^InputStream input (io/input-stream (sto/get-object-path storage object))]
-          (.read input)
-          true)
-        (catch NoSuchFileException _ false))
-      (stimpl/exists-object? backend object))))
-
-(defn- probe-objects
-  [cfg {:keys [objects originals] :as plan}]
-  (let [storage (sto/resolve cfg)]
-    (assoc plan :objects
-           (into {}
-                 (filter (fn [[id object]]
-                           (or (object-available? storage object)
-                               (when (contains? originals id)
-                                 (reject-unavailable-media)))))
-                 objects))))
+    (availability/get-object-plan cfg rows (remove #(= file-id (:file-id %)) rows)
+                                  lock reject-unavailable-media)))
 
 (defn prepare
   "Probe each required storage object once, before the RPC locks the file.
@@ -125,18 +63,7 @@
                             (let [data (get-data cfg)]
                               (with-owned-pointers cfg file-id nil
                                 (get-media-plan cfg file-id (get-media-ids data) can-read-source? false)))))]
-    (probe-objects cfg plan)))
-
-(defn- revalidate-plan
-  [preflight {:keys [rows originals objects] :as plan}]
-  (when-not (and (= rows (:rows preflight))
-                 (every? #(= (get objects %) (get-in preflight [:objects %])) originals))
-    (reject-unavailable-media))
-  ;; Thumbnails are optional. Keep one only if the probe found it and its
-  ;; metadata still describes the same live object under the write locks.
-  (assoc plan :objects (into {} (filter (fn [[id object]]
-                                          (= object (get-in preflight [:objects id]))))
-                             objects)))
+    (availability/probe-objects cfg plan reject-unavailable-media)))
 
 (defn- update-present
   [value k f]
@@ -232,8 +159,8 @@
     (let [ids      (get-media-ids data)
           plan     (get-media-plan cfg file-id ids can-read-source? true)
           plan     (if preflight
-                     (revalidate-plan preflight plan)
-                     (probe-objects cfg plan))
+                     (availability/revalidate-plan preflight plan reject-unavailable-media)
+                     (availability/probe-objects cfg plan reject-unavailable-media))
           copies   (copy-foreign-rows cfg file-id plan)
           remap    (d/update-vals copies :id)
           restored (if (seq remap) (relink-media data copies remap) data)]

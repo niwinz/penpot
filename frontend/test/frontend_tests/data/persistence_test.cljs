@@ -19,6 +19,7 @@
   `mock/with-mocks` with an explicit `done` chain."
   (:require
    [app.common.files.changes :as cpc]
+   [app.common.geom.point :as gpt]
    [app.common.test-helpers.components :as cthc]
    [app.common.test-helpers.compositions :as ctho]
    [app.common.test-helpers.files :as cthf]
@@ -42,15 +43,20 @@
    [app.main.data.persistence.commits :as pcm]
    [app.main.data.render-wasm :as drw]
    [app.main.data.workspace :as dw]
+   [app.main.data.workspace.colors :as dwcol]
    [app.main.data.workspace.common :as dwc]
    [app.main.data.workspace.libraries :as dwl]
    [app.main.data.workspace.notifications :as dwn]
+   [app.main.data.workspace.pages :as dwp]
+   [app.main.data.workspace.selection :as dws]
    [app.main.data.workspace.undo :as dwu]
    [app.main.errors :as errors]
    [app.main.refs :as refs]
    [app.main.repo :as rp]
    [app.main.store :as st]
    [app.main.worker :as mw]
+   [app.plugins.library :as plugin-lib]
+   [app.plugins.register :as plugin-register]
    [app.util.i18n :as i18n]
    [app.util.timers :as ts]
    [beicon.v2.core :as rx]
@@ -58,6 +64,7 @@
    [frontend-tests.helpers.async :as async]
    [frontend-tests.helpers.mock :as mock]
    [frontend-tests.helpers.persistence :as thp :refer [local-commit with-persistence]]
+   [frontend-tests.tokens.helpers.state :as tohs]
    [okulary.core :as l]
    [potok.v2.core :as ptk]))
 
@@ -3200,6 +3207,274 @@
          (->> (case cmd :update-file-v2 save :get-file read (rx/empty))
               (rx/take 1)
               (rx/observe-on :async)))))))
+
+(defn- image-color
+  [media-id]
+  {:id (uuid/next)
+   :name "Image color"
+   :image {:id media-id :name "Image color" :width 20 :height 20 :mtype "image/png"}})
+
+(defn- clone-library-color
+  [store library-id color-id]
+  (mock/with-mocks*
+    {st/state store
+     st/emit! (fn
+                ([event] (ptk/emit! store event))
+                ([event & events] (apply ptk/emit! store event events)))
+     plugin-register/check-permission (constantly true)}
+    (let [plugin-id "00000000-0000-0000-0000-000000000000"
+          ^js color (plugin-lib/lib-color-proxy plugin-id library-id color-id)
+          ^js copy  (.clone color)]
+      (uuid/parse (.-id copy)))))
+
+(defn- posted-color-image
+  [request color-id]
+  (some (fn [{:keys [type color]}]
+          (when (and (= :add-color type) (= color-id (:id color)))
+            (get-in color [:image :id])))
+        (mapcat :changes (:commits (second request)))))
+
+(t/deftest ^:async redoing-a-cloned-image-color-is-rejected-if-the-source-is-no-longer-readable
+  (await
+   (with-persistence
+     (^:async fn [{:keys [file-id store requests requests$ response failures]}]
+       (let [page-id  (uuid/next)
+             source   (uuid/next)
+             local    (uuid/next)
+             library  (uuid/next)
+             original (image-color source)
+             data     (thp/file-data page-id (uuid/next) "Unrelated")
+             _        (ptk/emit! store
+                                 (thp/open-file-with-library file-id library page-id data
+                                                             {:colors {(:id original) original}})
+                                 #(assoc % :workspace-undo {:items [] :index -1})
+                                 (tohs/watch-undo-stack))
+             id       (await (clone-library-color store library (:id original)))
+             color    (assoc original :id id)
+             path     [:files file-id :data :colors id]
+             used-id  #(get-in @store (into path [:image :id]))]
+         (await (async/wait-for-store store #(= source (used-id)) "the cloned color is on canvas"))
+         (ptk/emit! store ::dps/force-persist)
+         (await (async/wait-for #(= 1 (count @requests)) "the cloned color is sent" {:signal requests$}))
+         (t/is (= source (posted-color-image (first @requests) id)))
+         (rx/push! response (assoc (thp/save-response 0) :edit-matches-request false))
+         (await (async/wait-for #(= [:update-file-v2 :get-file] (mapv first @requests))
+                                "the changed image ID requires a read" {:signal requests$}))
+         (t/is (= "no-store" (::rp/cache (meta (second (peek @requests))))))
+         (rx/push! response {:id file-id :revn 1 :vern 0
+                             :data (assoc-in data [:colors id] (assoc-in color [:image :id] local))})
+         (await (async/wait-for-store store #(= local (used-id)) "the saved color uses the local image"))
+         (await (async/wait-for-store store #(= :saved (get-in @store [:persistence :status]))
+                                      "the accepted save settles"))
+         (let [item (get-in @store [:workspace-undo :items 0])]
+           (t/is (= source (get-in item [:redo-changes 0 :color :image :id])))
+           (ptk/emit! store dwu/undo)
+           (await (async/wait-for-store store #(nil? (used-id)) "undo removes the cloned color"))
+           (ptk/emit! store ::dps/force-persist)
+           (await (async/wait-for #(= 3 (count @requests)) "the undo is saved" {:signal requests$}))
+           (rx/push! response (thp/save-response 1))
+           (await (async/wait-for-store store #(= :saved (get-in @store [:persistence :status]))
+                                        "the undo settles"))
+           (ptk/emit! store dwu/redo)
+           (await (async/wait-for-store store #(= source (used-id)) "redo uses the original history entry"))
+           (ptk/emit! store ::dps/force-persist)
+           (await (async/wait-for #(= 4 (count @requests)) "redo is sent" {:signal requests$}))
+           (let [request (peek @requests)
+                 commit  (-> request second :commits first :commit-id)]
+             (t/is (= source (posted-color-image request id)))
+             (rx/push! response (-> (thp/rejection commit)
+                                    (assoc :revn 2)
+                                    (assoc-in [:rejected :error :code] :foreign-file-media))))
+           (await (async/wait-for-store store #(nil? (used-id)) "the denied redo is rolled back"))
+           (await (async/wait-for #(seq @failures) "the user is warned about the rejection"))
+           (t/is (= [:foreign-file-media] (mapv (comp :code ex-data) @failures)))
+           (t/is (= [item] (get-in @store [:workspace-undo :items])))
+           (t/is (= -1 (get-in @store [:workspace-undo :index])))
+           (t/is (= [:update-file-v2 :get-file :update-file-v2 :update-file-v2]
+                    (mapv first @requests)))))))))
+
+(t/deftest ^:async a-partly-accepted-save-installs-the-local-image-and-not-the-rejected-color
+  (await
+   (with-persistence
+     (^:async fn [{:keys [file-id store requests requests$ response]}]
+       (let [page-id    (uuid/next)
+             shape-id   (uuid/next)
+             source     (uuid/next)
+             local      (uuid/next)
+             accepted   (image-color source)
+             refused    (image-color (uuid/next))
+             accept-id  (:id accepted)
+             refused-id (:id refused)
+             data       (thp/file-data page-id shape-id "Unrelated")
+             other-id   (uuid/next)
+             other-page (uuid/next)
+             other-shape (uuid/next)
+             colors     #(get-in @store [:files file-id :data :colors])]
+         (ptk/emit! store (thp/open-file file-id page-id data)
+                    #(assoc-in % [:files other-id]
+                               {:id other-id :revn 0 :vern 0
+                                :data (thp/file-data other-page other-shape "Independent")})
+                    (dwl/add-color accepted {:rename? false})
+                    (dwl/add-color refused {:rename? false}))
+         (await (async/wait-for-store store #(= 2 (count (colors))) "both image colors are provisional"))
+         (ptk/emit! store ::dps/force-persist)
+         (await (async/wait-for #(= 1 (count @requests)) "both colors are in the same save" {:signal requests$}))
+         (ptk/emit! store (dch/commit-changes {:file-id other-id
+                                               :redo-changes [(thp/rename other-page other-shape "Pending")]
+                                               :undo-changes [(thp/rename other-page other-shape "Independent")]}))
+         (await (async/wait-for-store store #(seq (get-in @store [:persistence :buffer]))
+                                      "an independent edit waits behind the save"))
+         (let [request        (first @requests)
+               refused-commit (-> request second :commits second :commit-id)]
+           (t/is (= source (posted-color-image request accept-id)))
+           (t/is (= (get-in refused [:image :id]) (posted-color-image request refused-id)))
+           (rx/push! response (-> (thp/partial-rejection 0 refused-commit)
+                                  (assoc :recovery {:mode :reload})
+                                  (assoc-in [:rejected :error :code] :foreign-file-media))))
+         (await (async/wait-for #(= [:update-file-v2 :get-file] (mapv first @requests))
+                                "a partial remap requires a read" {:signal requests$}))
+         (t/is (= "no-store" (::rp/cache (meta (second (peek @requests))))))
+         (rx/push! response {:id file-id :revn 1 :vern 0
+                             :data (assoc-in data [:colors accept-id] (assoc-in accepted [:image :id] local))})
+         (await (async/wait-for-store store #(= local (get-in (colors) [accept-id :image :id]))
+                                      "the server color is installed with its local image"))
+         (t/is (= #{accept-id} (set (keys (colors)))))
+         (t/is (= "Pending" (thp/shape-name store other-id other-page other-shape))))))))
+
+(defn- save-linked-image-color
+  [stroke?]
+  (with-persistence
+    (^:async fn [{:keys [file-id store requests requests$ response]}]
+      (let [page-id  (uuid/next)
+            shape-id (uuid/next)
+            library  (uuid/next)
+            source   (uuid/next)
+            local    (uuid/next)
+            color    (image-color source)
+            attr     (if stroke? :strokes :fills)
+            image    (if stroke? :stroke-image :fill-image)
+            ref-id   (if stroke? :stroke-color-ref-id :fill-color-ref-id)
+            ref-file (if stroke? :stroke-color-ref-file :fill-color-ref-file)
+            data     (thp/file-data page-id shape-id "Shape" :strokes [cts/default-stroke])
+            path     [:files file-id :data :pages-index page-id :objects shape-id attr 0]
+            at       #(get-in @store (conj path %))]
+        (ptk/emit! store (thp/open-file file-id page-id data)
+                   #(assoc-in % [:workspace-local :selected] #{shape-id})
+                   (dwcol/apply-color-from-assets library color stroke?))
+        (await (async/wait-for-store store #(= source (:id (at image))) "the linked color applies"))
+        (ptk/emit! store ::dps/force-persist)
+        (await (async/wait-for #(= 1 (count @requests)) "the image color edit is sent" {:signal requests$}))
+        (let [ops (->> (get-in @requests [0 1 :commits])
+                       (mapcat :changes)
+                       (mapcat :operations))
+              paint (some #(when (= attr (:attr %)) (first (:val %))) ops)]
+          (t/is (= library (get paint ref-file)))
+          (t/is (= (:id color) (get paint ref-id)))
+          (t/is (= source (get-in paint [image :id]))))
+        (rx/push! response (assoc (thp/save-response 0) :edit-matches-request false))
+        (await (async/wait-for #(= :get-file (first (peek @requests)))
+                               "the image is relinked on the server" {:signal requests$}))
+        (rx/push! response {:id file-id :revn 1 :vern 0
+                            :data (assoc-in (get-in @store [:files file-id :data])
+                                            (into (subvec path 3) [image :id]) local)})
+        (await (async/wait-for-store store #(= local (:id (at image))) "the local image is installed"))
+        (t/is (= library (at ref-file)))
+        (t/is (= (:id color) (at ref-id)))
+        (t/is (= [:update-file-v2 :get-file] (mapv first @requests)))))))
+
+(t/deftest ^:async a-linked-image-fill-keeps-its-color-link-after-reconciliation
+  (await (save-linked-image-color false)))
+
+(t/deftest ^:async a-linked-image-stroke-keeps-its-color-link-after-reconciliation
+  (await (save-linked-image-color true)))
+
+(t/deftest ^:async saving-a-library-component-instance-keeps-the-link-and-installs-local-media
+  (await
+   (with-persistence
+     (^:async fn [{:keys [file-id store requests requests$ response]}]
+       (let [source   (uuid/next)
+             local    (uuid/next)
+             fill     {:fill-image (:image (image-color source))}
+             library  (-> (cthf/sample-file :image-library)
+                          (ctho/add-simple-component :image-component :image-main :image-child
+                                                     :child-params {:fills [fill]})
+                          (assoc :library-of file-id :vern 0 :revn 0))
+             consumer (cthf/sample-file nil :id file-id)
+             page-id  (cthf/current-page-id consumer)
+             objects  #(get-in @store [:files file-id :data :pages-index page-id :objects])
+             id-ref   (atom nil)]
+         (ptk/emit! store (thp/open-file-with-library file-id (:id library) page-id
+                                                      (:data consumer) (:data library))
+                    (dwl/instantiate-component (:id library) (cthi/id :image-component) (gpt/point 10 10)
+                                               {:id-ref id-ref :origin "sidebar"}))
+         (await (async/wait-for-store store #(some? (get (objects) @id-ref)) "the instance exists"))
+         (let [child (first (get-in (objects) [@id-ref :shapes]))]
+           (t/is (= [fill] (get-in (objects) [child :fills])))
+           (ptk/emit! store ::dps/force-persist)
+           (await (async/wait-for #(= :update-file-v2 (first (peek @requests))) "the instance is sent"
+                                  {:signal requests$}))
+           (t/is (some #(= [fill] (get-in % [:obj :fills]))
+                       (mapcat :changes (get-in (peek @requests) [1 :commits]))))
+           (rx/push! response (assoc (thp/save-response 0) :edit-matches-request false))
+           (await (async/wait-for #(= :get-file (first (peek @requests))) "the changed image needs a read"
+                                  {:signal requests$}))
+           (rx/push! response {:id file-id :revn 1 :vern 0
+                               :data (assoc-in (get-in @store [:files file-id :data])
+                                               [:pages-index page-id :objects child :fills 0 :fill-image :id] local)})
+           (await (async/wait-for-store store #(= local (get-in (objects) [child :fills 0 :fill-image :id]))
+                                        "the instance uses the local image"))
+           (t/is (= (:id library) (get-in (objects) [@id-ref :component-file])))
+           (t/is (= [:update-file-v2 :get-file] (mapv first @requests)))))))))
+
+(defn- duplicate-local-image-resource
+  [kind]
+  (with-persistence
+    (^:async fn [{:keys [file-id store requests requests$ response]}]
+      (let [image-id  (uuid/next)
+            color     (image-color image-id)
+            file      (-> (cthf/sample-file nil :id file-id)
+                          (ctho/add-simple-component :local-component :local-main :local-child
+                                                     :child-params {:fills [{:fill-image (:image color)}]})
+                          (assoc-in [:data :colors (:id color)] color))
+            page-id   (cthf/current-page-id file)
+            resources #(let [data (get-in @store [:files file-id :data])]
+                         (case kind
+                           :color (into [] (keep (comp :id :image)) (vals (:colors data)))
+                           (into [] (comp (mapcat (comp vals :objects))
+                                          (keep (fn [shape] (get-in shape [:fills 0 :fill-image :id]))))
+                                 (vals (:pages-index data)))))
+            event     (case kind
+                        :shape     (dws/duplicate-shapes #{(cthi/id :local-main)})
+                        :page      (dwp/duplicate-page page-id)
+                        :component (dwl/duplicate-component file-id (cthi/id :local-component))
+                        :color     (dwl/duplicate-color file-id (:id color)))]
+        (ptk/emit! store (thp/open-file file-id page-id (:data file))
+                   #(assoc % :workspace-undo {:items [] :index -1})
+                   (tohs/watch-undo-stack)
+                   event)
+        (await (async/wait-for-store store #(= 2 (count (resources))) "the duplicate keeps an image"))
+        (t/is (= [image-id image-id] (resources)))
+        (await (async/wait-for-store store #(= 1 (count (get-in @store [:workspace-undo :items])))
+                                     "the duplicate has one undo entry"))
+        (ptk/emit! store ::dps/force-persist)
+        (await (async/wait-for #(= :update-file-v2 (first (peek @requests))) "the local duplicate is sent"
+                               {:signal requests$}))
+        (rx/push! response (thp/save-response 0))
+        (await (async/wait-for-store store #(= :saved (get-in @store [:persistence :status]))
+                                     "the duplicate is saved"))
+        (t/is (= [:update-file-v2] (mapv first @requests)))))))
+
+(t/deftest ^:async duplicating-a-shape-reuses-its-image-in-the-same-file
+  (await (duplicate-local-image-resource :shape)))
+
+(t/deftest ^:async duplicating-a-page-reuses-its-images-in-the-same-file
+  (await (duplicate-local-image-resource :page)))
+
+(t/deftest ^:async duplicating-a-component-reuses-its-images-in-the-same-file
+  (await (duplicate-local-image-resource :component)))
+
+(t/deftest ^:async duplicating-a-color-reuses-its-image-in-the-same-file
+  (await (duplicate-local-image-resource :color)))
 
 (defn- open-with-new-child
   "Opens a page whose root holds `shape-id` and the new child `child`, as
