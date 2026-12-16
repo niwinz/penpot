@@ -40,6 +40,7 @@
    [app.main.store :as st]
    [app.main.ui.workspace.sidebar.versions :as versions-ui]
    [app.main.worker :as mw]
+   [app.util.i18n :refer [tr]]
    [app.util.timers :as tm]
    [beicon.v2.core :as rx]
    [cljs.test :as t :include-macros true]
@@ -562,6 +563,54 @@
 (defn- wait-for-restore-request
   [requests command]
   (async/wait-for #(some (fn [[request]] (= request command)) @requests) (name command)))
+
+(t/deftest ^:async unavailable-snapshot-media-warns-and-returns-to-the-live-file
+  (await
+   (with-restore
+     (^:async fn [{:keys [file-id store live history restore requests errors]}]
+       (let [snapshot-id (uuid/next)
+             message     (tr "workspace.versions.restore-media-unavailable")]
+         (ptk/emit! store (versions/enter-preview snapshot-id))
+         (ptk/emit! store #(assoc-in % [:files file-id :revn] 1))
+         (confirm-current-restore store)
+         (await (wait-for-restore-request requests :restore-file-snapshot))
+         (await (async/observe
+                 (rx/of (ex-info "Image unavailable" {:type :validation :code :snapshot-media-unavailable}))
+                 :on-next #(rx/error! restore %)))
+         (await (async/wait-for-store store #(= message (get-in @store [:notification :content]))
+                                      "the unavailable snapshot media warning appears"))
+         (t/is (= :warning (get-in @store [:notification :level])))
+         (t/is (= live (get-in @store [:files file-id])))
+         (t/is (= history (:workspace-undo @store)))
+         (t/is (nil? (get-in @store [:workspace-global :preview-id])))
+         (t/is (nil? (versions/get-version-controls @store)))
+         (t/is (not (dch/restore-edit-blocked? @store file-id)))
+         (t/is (not-any? (comp #{:get-file} first) @requests))
+         (t/is (empty? @errors)))))))
+
+(t/deftest ^:async successful-restore-clears-preview-only-after-loading
+  (await
+   (with-restore
+     (^:async fn [{:keys [file-id store live restore read restored requests errors]}]
+       (let [snapshot-id (uuid/next)]
+         (ptk/emit! store (versions/enter-preview snapshot-id))
+         (confirm-current-restore store)
+         (await (wait-for-restore-request requests :restore-file-snapshot))
+         (await (async/observe (rx/of nil) :on-next #(rx/push! restore %)))
+         (await (wait-for-restore-request requests :get-file))
+         (t/is (= :loading (:phase (versions/get-version-controls @store))))
+         (t/is (= snapshot-id (get-in @store [:workspace-global :preview-id])))
+         (t/is (= live (get-in @store [:workspace-versions :backup])))
+         (ptk/emit! store (ptk/data-event ::dw/bundle-fetched {:file-id (uuid/next)}))
+         (t/is (= snapshot-id (get-in @store [:workspace-global :preview-id]))
+               "A different file cannot complete this restore")
+         (await (async/observe (rx/of restored) :on-next #(rx/push! read %)))
+         (await (async/wait-for-store store #(= restored (get-in @store [:files file-id]))
+                                      "the confirmed restore installs"))
+         (t/is (nil? (get-in @store [:workspace-global :read-only?])))
+         (t/is (nil? (get-in @store [:workspace-global :preview-id])))
+         (t/is (nil? (get-in @store [:workspace-versions :backup])))
+         (t/is (empty? @errors)))))))
 
 (defn- ^:async with-linked-text-edit
   [broken scenario]

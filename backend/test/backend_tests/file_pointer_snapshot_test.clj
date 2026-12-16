@@ -1791,8 +1791,8 @@
         (t/is (some? (get ids page-3)))))))
 
 (t/deftest restore-validates-shared-pages-without-rewriting-them
-  ;; A system snapshot has its own expiry. Verify its page bytes in storage
-  ;; without dereferencing or replacing the pointers during encoding.
+  ;; Check each page's stored bytes once. The media scan reuses those decoded
+  ;; pages and the writer retains their original fragment IDs.
   (let [profile (th/create-profile* 1)
         file    (th/create-file* 1 {:profile-id (:id profile)
                                     :project-id (:default-project-id profile)
@@ -1817,7 +1817,7 @@
                     :changes (add-rect-change page-1 (uuid/random)))
 
       (let [offloaded (th/run-task! :offload-file-data {:file-id file-id})
-            reads     (atom #{})
+            reads     (atom {})
             loads     (atom 0)
             load      fdata/load-pointer
             resolve   fdata/resolve-file-data]
@@ -1826,7 +1826,7 @@
         (t/is (ct/is-before? (ct/now) (:deleted-at snap)))
         (with-redefs [fdata/resolve-file-data
                       (fn [cfg row]
-                        (swap! reads conj (:id row))
+                        (swap! reads update (:id row) (fnil inc 0))
                         (resolve cfg row))
                       fdata/load-pointer
                       (fn [cfg file-id id]
@@ -1835,7 +1835,7 @@
           (db/tx-run! th/*system*
                       (fn [cfg] (fsnap/restore cfg file-id (:id snap)))))
 
-        (t/is (every? @reads (vals page-ids)))
+        (t/is (= (zipmap (vals page-ids) (repeat 1)) (select-keys @reads (vals page-ids))))
         (t/is (zero? @loads))
         (t/is (= page-ids (page-pointer-ids file-id)))))))
 

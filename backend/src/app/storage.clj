@@ -417,7 +417,10 @@
        result))))
 
 (defn get-object-bytes
-  "Return object bytes. `::normalize-missing` normalizes S3 missing keys."
+  "Return a byte array of object content. By default a confirmed missing
+  object is `::impl/object-bytes-not-found`. With `::normalize-missing`,
+  S3 reports `:object-not-found`, as it does for stream reads.
+  `:include-deleted?` bypasses the object's expiration check."
   [storage object & {:keys [::normalize-missing] :as options}]
   (assert (valid-storage? storage))
   (when (readable? object options)

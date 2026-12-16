@@ -45,6 +45,12 @@ const writable = Writable.toWeb(output);
 await penpot.exportStream(context, writable);
 ```
 
+### Images
+
+`context.addFileMedia(params, blob)` registers an image in the current file and returns its ID. `context.getMediaAsImage(id)` returns an image descriptor for a shape fill. It prefers the registration in the current file and falls back to a registration in another file only if that ID was registered once. It returns `null` for a missing or ambiguous ID.
+
+Export gives each file its own media IDs without changing the build context. Files that use the same registered `Blob` can share one copy of its bytes in the archive. When an image reference does not resolve to a registration, export writes a transparent placeholder instead. Register each image with a supported, non-empty MIME type; export rejects registered `Blob` objects with invalid types.
+
 ## Developer Guide
 
 ### How to publish

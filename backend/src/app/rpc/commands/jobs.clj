@@ -13,6 +13,7 @@
   never runs it: it freezes what the job will do, and the work belongs to the
   runner."
   (:require
+   [app.binfile.v1 :as bf.v1]
    [app.common.data :as d]
    [app.common.exceptions :as ex]
    [app.common.schema :as sm]
@@ -183,7 +184,13 @@
 
   The caller supplies an owned, complete chunked upload. The worker
   assembles and checks its package; this command never reads a caller
-  supplied path or the uploaded blobs."
+  supplied path or the uploaded blobs.
+
+  Version is optional. Since Penpot 2.21, v1 import requires
+  `enable-binfile-v1-import`. When disabled, a request with `version: 1`
+  returns HTTP 400 `binfile-v1-disabled` without creating a job. If
+  version is omitted and the worker detects v1, the job fails with the
+  same code."
   {::doc/added "2.20"
    ::webhooks/event? true
    ::sm/params schema:create-import-binfile-job
@@ -195,7 +202,8 @@
         ;; the RPC layer decoded the params against the create schema
         ;; before the command ran
         given      (:params envelope)
-        project-id (:project-id given)]
+        project-id (:project-id given)
+        upload-id  (:upload-id envelope)]
 
     ;; the edition permission is checked here so a refusal arrives
     ;; synchronously and before the upload is assembled; the handler
@@ -205,18 +213,25 @@
     (quotes/check! cfg {::quotes/id ::quotes/import-jobs-per-profile
                         ::quotes/profile-id profile-id})
 
-    (let [{:keys [summary team-id]}
+    (let [{:keys [summary team-id error]}
           (db/tx-run! cfg
                       (fn [tx-cfg]
-                        (let [_       (media/validate-upload-session tx-cfg profile-id (:upload-id envelope))
+                        (let [_       (media/validate-upload-session tx-cfg profile-id upload-id)
                               project (projects/get-project-for-update tx-cfg project-id)
-                              _       (projects/check-edition-permissions! tx-cfg profile-id project-id)
-                              team-id (:team-id project)
-                              params  (assoc given :team-id team-id :upload-id (:upload-id envelope))
-                              params  (jobs/validate-params job-def params)
-                              job-id  (submit-job tx-cfg job-def :import-binfile params profile-id)]
-                          {:summary (get-job-summary tx-cfg job-id)
-                           :team-id team-id})))]
+                              _       (projects/check-edition-permissions! tx-cfg profile-id project-id)]
+                          (if-let [error (bf.v1/get-import-disabled-error (:version given))]
+                            (do
+                              (jobs/retire-unreferenced-import-upload tx-cfg {:id upload-id :profile-id profile-id})
+                              {:error error})
+                            (let [team-id (:team-id project)
+                                  params  (assoc given :team-id team-id :upload-id upload-id)
+                                  params  (jobs/validate-params job-def params)
+                                  job-id  (submit-job tx-cfg job-def :import-binfile params profile-id)]
+                              {:summary (get-job-summary tx-cfg job-id)
+                               :team-id team-id})))))]
+      ;; Commit upload retirement before returning the validation error.
+      (when error
+        (throw error))
       (with-meta summary
         {::audit/props {:job-id (:id summary)
                         :team-id team-id}}))))

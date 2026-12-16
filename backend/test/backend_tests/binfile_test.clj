@@ -8,6 +8,7 @@
   "Internal binfile test, no RPC involved"
   (:require
    [app.binfile.common :as bfc]
+   [app.binfile.media :as bfmedia]
    [app.binfile.v1 :as v1]
    [app.binfile.v3 :as v3]
    [app.common.data :as d]
@@ -48,6 +49,7 @@
    [yetti.response :as yres])
   (:import
    com.github.luben.zstd.ZstdInputStream
+   com.github.luben.zstd.ZstdOutputStream
    java.io.ByteArrayInputStream
    java.io.ByteArrayOutputStream
    java.io.DataInputStream
@@ -316,6 +318,48 @@
       (assoc ::bfc/input path)
       (v3/import-files!)
       (:file-ids)))
+
+(t/deftest v3-round-trip-preserves-media-used-only-by-a-library-color
+  (let [profile (th/create-profile* 1)
+        file    (th/create-file* 1 {:profile-id (:id profile)
+                                    :project-id (:default-project-id profile)})
+        storage (stt/configure-storage-backend (::sto/storage th/*system*))
+        object  (sto/put-object! storage {::sto/content (sto/content "color image")
+                                          :content-type "image/png"
+                                          :bucket "file-media-object"})
+        image   (th/create-file-media-object* {:file-id (:id file) :media-id (:id object)})
+        color   {:id (uuid/next)
+                 :name "Image color"
+                 :image (select-keys image [:id :width :height :mtype])}]
+    (update-file! :file-id (:id file)
+                  :profile-id (:id profile)
+                  :revn 0
+                  :changes [{:type :add-color :color color}])
+    (let [imported-id (first (import-bundle profile (export-file file)))
+          imported    (bfc/get-file th/*system* imported-id :read-only? true)
+          image-id    (get-in imported [:data :colors (:id color) :image :id])
+          media       (th/db-get :file-media-object {:id image-id})]
+      (t/is (uuid? image-id))
+      (t/is (not= (:id image) image-id))
+      (t/is (= imported-id (:file-id media)))
+      (t/is (some? (sto/get-object storage (:media-id media)))))))
+
+(t/deftest binfile-media-lookup-does-not-include-another-files-color-only-media
+  (let [profile (th/create-profile* 1)
+        opts    {:profile-id (:id profile) :project-id (:default-project-id profile)}
+        file    (th/create-file* 1 opts)
+        other   (th/create-file* 2 opts)
+        storage (stt/configure-storage-backend (::sto/storage th/*system*))
+        object  (sto/put-object! storage {::sto/content (sto/content "color image")
+                                          :content-type "image/png"
+                                          :bucket "file-media-object"})
+        image   (th/create-file-media-object* {:file-id (:id other) :media-id (:id object)})
+        color   {:id (uuid/next)
+                 :name "Image color"
+                 :image (select-keys image [:id :width :height :mtype])}
+        file    (-> (bfc/get-file th/*system* (:id file) :realize? true :read-only? true)
+                    (assoc-in [:data :colors (:id color)] color))]
+    (t/is (empty? (bfc/get-file-media th/*system* file)))))
 
 (defn- read-manifest
   [path]
@@ -3044,12 +3088,17 @@
   (let [file    (prepare-file-with-media (th/create-profile* 1))
         media   (first (th/db-query :file-media-object {:file-id (:id file)}))
         output  (export-file file)
-        path    (str "files/" (:id file) "/media/" (:id media) ".json")]
-    (with-open [zip   (ZipFile. (.toFile ^java.nio.file.Path output))
-                input (.getInputStream zip (.getEntry zip path))]
-      (let [decoded (v3/decode-media (json/read-str (slurp input) :key-fn cjson/read-kebab-key))]
-        (t/is (= (:media-id media) (:media-id decoded)))
-        (t/is (every? legacy-media-columns (keys decoded)))))))
+        prefix  (str "files/" (:id file) "/media/")]
+    (with-open [zip (ZipFile. (.toFile ^java.nio.file.Path output))]
+      (let [entry (->> (enumeration-seq (.entries zip))
+                       (filter #(.startsWith (.getName ^ZipEntry %) prefix))
+                       first)]
+        (with-open [input (.getInputStream zip ^ZipEntry entry)]
+          (let [decoded (v3/decode-media (json/read-str (slurp input) :key-fn cjson/read-kebab-key))]
+            (t/is (not= (:id media) (:id decoded)))
+            (t/is (= (str prefix (:id decoded) ".json") (.getName ^ZipEntry entry)))
+            (t/is (= (:media-id media) (:media-id decoded)))
+            (t/is (every? legacy-media-columns (keys decoded)))))))))
 
 (t/deftest import-rejects-oversized-object
   ;; import must reject storage objects exceeding default-max-binary-entry-size
@@ -3926,6 +3975,11 @@
         (t/is (= (set (map (juxt :file-id :library-file-id) syncs))
                  (set (map (juxt :file-id :library-file-id) rels))))))))
 
+(defn- import-opt-in-v1
+  [cfg]
+  (binding [cf/flags (conj cf/flags :binfile-v1-import)]
+    (v1/import-files! cfg)))
+
 (t/deftest import-v1-skips-circular-library-relations
   ;; Issue #12052 also names the version 1 importer: importing a package
   ;; whose libraries use each other must not recreate the cycle. The cycle
@@ -3962,7 +4016,7 @@
                                   (assoc ::bfc/project-id (:default-project-id profile))
                                   (assoc ::bfc/profile-id (:id profile))
                                   (assoc ::bfc/input output)
-                                  (v1/import-files!)))
+                                  (import-opt-in-v1)))
             rels   (mapcat #(db/query th/*system* :file-library-rel {:file-id %})
                            result)
             syncs  (mapcat #(db/query th/*system* :file-library-sync {:file-id %})
@@ -4018,7 +4072,7 @@
                              ::bfc/include-libraries true)
                       (io/output-stream output))
     (assert-imported-library-chain
-     (:file-ids (v1/import-files! (assoc th/*system*
+     (:file-ids (import-opt-in-v1 (assoc th/*system*
                                          ::bfc/profile-id (:id profile)
                                          ::bfc/project-id (:default-project-id profile)
                                          ::bfc/input output))))))
@@ -4039,7 +4093,7 @@
     (v1/export-files! (assoc th/*system* ::bfc/file-ids #{(:id file)}
                              ::bfc/include-libraries true)
                       (io/output-stream output))
-    (let [ids       (:file-ids (v1/import-files! (assoc th/*system*
+    (let [ids       (:file-ids (import-opt-in-v1 (assoc th/*system*
                                                         ::bfc/profile-id (:id profile)
                                                         ::bfc/project-id (:default-project-id profile)
                                                         ::bfc/input output)))
@@ -4214,7 +4268,7 @@
       (v1/export-files! (assoc th/*system* ::bfc/file-ids #{(:id file)}
                                ::bfc/include-libraries true)
                         (io/output-stream output)))
-    (let [ids   (:file-ids (v1/import-files! (assoc th/*system*
+    (let [ids   (:file-ids (import-opt-in-v1 (assoc th/*system*
                                                     ::bfc/profile-id (:id profile)
                                                     ::bfc/project-id (:default-project-id profile)
                                                     ::bfc/input output)))
@@ -4265,7 +4319,7 @@
   (let [profile (th/create-profile* 1)
         file    (prepare-simple-file profile)
         output  (tmp/tempfile :suffix ".penpot")]
-    (with-redefs [bfc/get-file-media (fn [& _] (throw (java.io.IOException. "unavailable")))]
+    (with-redefs [bfmedia/prepare-storage-export (fn [& _] (throw (java.io.IOException. "unavailable")))]
       (t/is (thrown? java.io.IOException
                      (v1/export-files! (assoc th/*system* ::bfc/file-ids #{(:id file)})
                                        (io/output-stream output)))))))
@@ -4274,7 +4328,7 @@
   (let [profile (th/create-profile* 1)
         file    (prepare-simple-file profile)
         output  (tmp/tempfile :suffix ".zip")]
-    (with-redefs [bfc/get-file-media (fn [& _] (throw (java.io.IOException. "unavailable")))]
+    (with-redefs [bfmedia/prepare-storage-export (fn [& _] (throw (java.io.IOException. "unavailable")))]
       (t/is (thrown? java.io.IOException
                      (v3/export-files! (assoc th/*system* ::bfc/file-ids #{(:id file)}
                                               ::bfc/output (io/output-stream output))))))))
@@ -4283,7 +4337,7 @@
   (let [profile (th/create-profile* 1)
         file    (prepare-simple-file profile)
         output  (tmp/tempfile :suffix ".zip")]
-    (with-redefs [bfc/get-file-media (fn [& _] (throw (ex-info "interrupted" {:type :interrupt})))]
+    (with-redefs [bfmedia/prepare-storage-export (fn [& _] (throw (ex-info "interrupted" {:type :interrupt})))]
       (t/is (thrown? clojure.lang.ExceptionInfo
                      (v3/export-files! (assoc th/*system* ::bfc/file-ids #{(:id file)}
                                               ::bfc/output (io/output-stream output))))))))
@@ -4310,7 +4364,7 @@
          (assoc th/*system* ::bfc/file-ids #{(:id file)}
                 ::bfc/include-libraries true)
          (io/output-stream output))))
-    (let [ids (:file-ids (v1/import-files!
+    (let [ids (:file-ids (import-opt-in-v1
                           (assoc th/*system*
                                  ::bfc/project-id (:default-project-id profile)
                                  ::bfc/profile-id (:id profile)
@@ -4392,7 +4446,7 @@
                                   (assoc ::bfc/project-id (:default-project-id profile))
                                   (assoc ::bfc/profile-id (:id profile))
                                   (assoc ::bfc/input output)
-                                  (v1/import-files!)))
+                                  (import-opt-in-v1)))
             rels   (mapcat #(db/query th/*system* :file-library-rel {:file-id %})
                            result)
             syncs  (mapcat #(db/query th/*system* :file-library-sync {:file-id %})
@@ -4777,6 +4831,124 @@
      :sobject sobject
      :storage storage}))
 
+(defn- v3-recovery-fixture
+  []
+  (let [profile      (th/create-profile* 1)
+        {:keys [file row storage sobject]} (prepare-file-with-media-object profile)
+        color-id     (uuid/next)
+        donor        (fn [i] (th/create-file* i {:profile-id (:id profile)
+                                                 :project-id (:default-project-id profile)}))
+        donors       (sort [(-> (donor 2) :id) (-> (donor 3) :id)])
+        consumer     (:id file)
+        path         (tmp/tempfile)
+        color        {:id color-id :name "Image" :image (select-keys row [:id :mtype :width :height])}]
+    (try
+      (db/tx-run! th/*system*
+                  (fn [cfg]
+                    (let [file (bfc/get-file cfg consumer :realize? true)]
+                      (bfc/update-file! cfg (assoc-in file [:data :colors color-id] color)))))
+      (v3/export-files! (assoc th/*system*
+                               ::bfc/file-ids (conj (set donors) consumer)
+                               ::bfc/export-type :detach-libraries
+                               ::bfc/output path))
+      (let [entries (read-zip-entries path)
+            row-key (some #(when (media-entry? %) %) (keys entries))
+            media   (read-json-entry (get entries row-key))]
+        {:profile profile :entries entries :media media :row-key row-key
+         :consumer consumer :color-id color-id :donors donors
+         :original (sto/get-object-bytes storage sobject)})
+      (finally
+        (fs/delete path)))))
+
+(defn- put-donor-row
+  [entries donor media]
+  (assoc entries (str "files/" donor "/media/" (:id media) ".json")
+         (cjson/encode media)))
+
+(defn- put-original
+  [entries ^bytes bytes content-type ext]
+  (let [id (str (uuid/next))]
+    [(assoc entries (str "objects/" id ".json")
+            (cjson/encode {:id id :content-type content-type :size (alength bytes)})
+            (str "objects/" id ext) bytes)
+     id]))
+
+(defn- get-recovered-image
+  [{:keys [profile color-id]} entries]
+  (let [path    (write-zip-entries entries)
+        storage (sto/resolve th/*system*)]
+    (try
+      (let [file (->> (:file-ids (import-zip profile path))
+                      (map #(bfc/get-file th/*system* % :realize? true :read-only? true))
+                      (some #(when (get-in % [:data :colors color-id]) %)))
+            id   (get-in file [:data :colors color-id :image :id])
+            row  (th/db-get :file-media-object {:id id})]
+        (assert-initial-base (:id file))
+        (t/is (= (:id file) (:file-id row)))
+        (t/is (= (:media-id row) (get-in file [:data :media id :media-id])))
+        {:row row
+         :bytes (some->> (:media-id row) (sto/get-object storage) (sto/get-object-bytes storage))})
+      (finally
+        (fs/delete path)))))
+
+(t/deftest v3-recovers-one-original-despite-conflicting-donor-descriptions
+  (let [{:keys [entries media row-key original donors] :as fixture} (v3-recovery-fixture)
+        [first-donor second-donor] donors
+        entries (-> entries
+                    (dissoc row-key)
+                    (put-donor-row first-donor (assoc media :name "First" :width 101))
+                    (put-donor-row second-donor (assoc media :name "Second"
+                                                       :width 102 :thumbnail-id (:media-id media))))
+        forward (get-recovered-image fixture entries)
+        reverse (get-recovered-image fixture
+                                     (map-json-entries entries #{"manifest.json"} #(update % :files reverse)))]
+    (t/is (= (sto/calculate-hash original)
+             (some-> (:bytes forward) sto/calculate-hash)
+             (some-> (:bytes reverse) sto/calculate-hash)))
+    (t/is (= "First" (get-in forward [:row :name]) (get-in reverse [:row :name])))
+    (t/is (= 101 (get-in forward [:row :width]) (get-in reverse [:row :width])))
+    (t/is (nil? (get-in forward [:row :thumbnail-id])))
+    (t/is (nil? (get-in reverse [:row :thumbnail-id])))))
+
+(t/deftest v3-recovers-equivalent-originals-with-different-object-ids
+  (let [{:keys [entries media row-key original donors] :as fixture} (v3-recovery-fixture)
+        [first-donor second-donor] donors
+        [entries alternate] (put-original (dissoc entries row-key) original "Image/JPEG; q=1" ".jpg")
+        entries (-> entries
+                    (put-donor-row first-donor media)
+                    (put-donor-row second-donor (assoc media :media-id alternate))
+                    ;; The consumer's own record is present but its original is missing.
+                    (assoc row-key (cjson/encode (assoc media :media-id (uuid/next)))))
+        result  (get-recovered-image fixture entries)]
+    (t/is (= (sto/calculate-hash original) (some-> (:bytes result) sto/calculate-hash)))))
+
+(t/deftest v3-does-not-combine-object-declarations-with-incompatible-mime-types
+  (let [{:keys [entries media row-key original donors] :as fixture} (v3-recovery-fixture)
+        [first-donor second-donor] donors
+        [entries alternate] (put-original (dissoc entries row-key) original "image/png" ".png")
+        entries (-> entries
+                    (put-donor-row first-donor media)
+                    (put-donor-row second-donor (assoc media :media-id alternate)))
+        result  (get-recovered-image fixture entries)]
+    (t/is (= "image/png" (get-in result [:row :mtype])))
+    (t/is (= 1 (get-in result [:row :width])))
+    (t/is (not= (sto/calculate-hash original) (some-> (:bytes result) sto/calculate-hash)))))
+
+(t/deftest v3-substitutes-an-ambiguous-original-but-prefers-a-usable-local-row
+  (let [{:keys [entries media row-key original donors] :as fixture} (v3-recovery-fixture)
+        [first-donor second-donor] donors
+        other   (with-open [input (io/input-stream (th/tempfile "backend_tests/test_files/sample2.jpg"))]
+                  (io/read input))
+        [entries alternate] (put-original entries other "image/jpeg" ".jpg")
+        entries (-> entries
+                    (put-donor-row first-donor media)
+                    (put-donor-row second-donor (assoc media :media-id alternate)))
+        absent  (get-recovered-image fixture (dissoc entries row-key))
+        own     (get-recovered-image fixture entries)]
+    (t/is (= 1 (get-in absent [:row :width])))
+    (t/is (= "image/png" (get-in absent [:row :mtype])))
+    (t/is (= (sto/calculate-hash original) (some-> (:bytes own) sto/calculate-hash)))))
+
 (t/deftest import-v3-ignores-storage-bucket-label
   (let [profile (th/create-profile* 1)
         {:keys [file sobject storage]} (prepare-file-with-media-object profile)
@@ -4840,17 +5012,20 @@
     (t/is (= "file-media-object" (:bucket (meta object))))
     (t/is (= hash (sto/calculate-hash (sto/get-object-bytes storage object))))))
 
-(t/deftest export-binfile-v3-rejects-missing-source-blob
+(t/deftest export-binfile-v3-omits-a-missing-optional-image-thumbnail
   (let [profile (th/create-profile* 1)
         {:keys [file row storage]} (prepare-file-with-media-object profile)
         source (put-image-object storage "file-object-thumbnail"
                                  "backend_tests/test_files/sample2.jpg")]
     (fs/delete (sto/get-object-path storage source))
     (th/db-update! :file-media-object {:thumbnail-id (:id source)} {:id (:id row)})
-    (let [error (try (export-to-zip (:id file))
-                     nil
-                     (catch clojure.lang.ExceptionInfo e (ex-data e)))]
-      (t/is (= :filesystem-object-does-not-exists (:code error))))))
+    (let [entries (read-zip-entries (export-to-zip (:id file)))
+          media   (->> entries
+                       (keep (fn [[name data]]
+                               (when (media-entry? name) (read-json-entry data))))
+                       first)]
+      (t/is (nil? (:thumbnail-id media)))
+      (t/is (= (str (:media-id row)) (:media-id media))))))
 
 (t/deftest export-resolution-caches-each-source-and-bucket
   (let [source-id (uuid/random)
@@ -5009,16 +5184,13 @@
     (t/is (= (sto/calculate-hash sample2)
              (sto/calculate-hash (sto/get-object-bytes backend obj2))))))
 
-(t/deftest import-binfile-v3-rejects-undefined-storage-reference
-  ;; A reference to an object that the bundle does not contain must be
-  ;; rejected: it would end up dangling or pointing to an object of another
-  ;; file.
+(t/deftest import-binfile-v3-omits-an-unused-media-row-without-archive-bytes
   (let [profile  (th/create-profile* 1)
         input    (th/tempfile real-penpot-export)
         file-id  (bundle-file-id (read-zip-entries input))
         media-id (uuid/random)
         entry    {:id media-id
-                  :name "sample"
+                  :name "Unused image without archive bytes"
                   :width 100
                   :height 100
                   :mtype "image/png"
@@ -5027,14 +5199,36 @@
         bundle   (prepare-bundle input media-entry? identity
                                  {(str "files/" file-id "/media/" media-id ".json")
                                   (cjson/encode entry)})
-        out      (try
-                   (import-zip profile bundle)
-                   :no-error
-                   (catch Throwable e
-                     (or (ex-data e) (some-> (ex-cause e) ex-data))))]
+        out      (import-zip profile bundle)
+        rows     (th/db-query :file-media-object {:file-id (first (:file-ids out))})]
 
-    (t/is (= :validation (:type out)))
-    (t/is (= :inconsistent-penpot-file (:code out)))))
+    (t/is (= 1 (count (:file-ids out))))
+    (t/is (not-any? #(= (:name entry) (:name %)) rows))))
+
+(t/deftest import-binfile-v3-rejects-a-missing-object-thumbnail
+  (let [profile (th/create-profile* 1)
+        entries (read-zip-entries (th/tempfile real-penpot-export))
+        thumb   (some (fn [[path data]]
+                        (when (thumbnail-entry? path)
+                          (read-json-entry data)))
+                      entries)
+        prefix  (str "objects/" (:media-id thumb) ".")
+        bundle  (write-zip-entries (into {} (remove (fn [[path _]] (str/starts-with? path prefix))) entries))]
+    (t/is (some? thumb))
+    (t/is (= :inconsistent-penpot-file
+             (try
+               (import-zip profile bundle)
+               (catch clojure.lang.ExceptionInfo cause (th/ex-code cause)))))))
+
+(t/deftest import-binfile-v3-rejects-missing-bytes-for-a-declared-non-image
+  (let [{:keys [profile entries media]} (v3-recovery-fixture)
+        path   (str "objects/" (:media-id media) ".json")
+        bundle (-> (map-json-entries entries #{path} #(assoc % :content-type "application/pdf"))
+                   (write-zip-entries))]
+    (t/is (= :inconsistent-penpot-file
+             (try
+               (import-zip profile bundle)
+               (catch clojure.lang.ExceptionInfo cause (th/ex-code cause)))))))
 
 (t/deftest import-binfile-v3-does-not-store-unreferenced-objects
   ;; Objects that no reference uses are not persisted.
@@ -5058,56 +5252,64 @@
     (t/is (empty? (th/db-exec! ["select id from storage_object where metadata->>'bucket' = ? or metadata->>'~:bucket' = ?"
                                 "file-thumbnail" "file-thumbnail"])))))
 
+(defn- v1-archive
+  [pairs objects]
+  (let [bytes (ByteArrayOutputStream.)]
+    (binding [v1/*position* (atom 0)]
+      (v1/write-header! bytes :v1)
+      (with-open [zstd (doto (ZstdOutputStream. bytes) (.setChecksum true))
+                  out  (DataOutputStream. zstd)]
+        (v1/write-label! out :v1/metadata)
+        (v1/write-obj! out {:files (mapv (comp :id first) pairs)})
+        (v1/write-label! out :v1/files)
+        (doseq [[file rows] pairs]
+          (v1/write-obj! out file)
+          (v1/write-obj! out rows))
+        (v1/write-label! out :v1/rels)
+        (v1/write-obj! out [])
+        (v1/write-label! out :v1/sobjects)
+        (v1/write-obj! out (mapv :id objects))
+        (doseq [{:keys [id ^bytes blob size meta]} objects]
+          (v1/write-uuid! out id)
+          (v1/write-obj! out meta)
+          (v1/write-stream! out (ByteArrayInputStream. blob) (or size (alength blob))))))
+    (.toByteArray bytes)))
+
+(defn- import-v1-bytes
+  [profile bytes]
+  (import-opt-in-v1 (assoc th/*system*
+                           ::bfc/input (ByteArrayInputStream. ^bytes bytes)
+                           ::bfc/profile-id (:id profile)
+                           ::bfc/project-id (:default-project-id profile))))
+
 (t/deftest import-binfile-v1-stores-objects-per-reference
-  ;; The legacy importer stores every object with the bucket required by the
-  ;; reference that uses it, and resolves each reference with its own object.
-  ;; The legacy format carries no bucket labels, so one object shared by a
-  ;; media thumbnail and by an object thumbnail has to be split in two.
+  ;; Older writers could use the same archive object in both thumbnail rows.
   (let [profile (th/create-profile* 1)
-        {:keys [file row sobject]} (prepare-file-with-media-object profile)
-
-        _      (th/db-update! :file-media-object
-                              {:thumbnail-id (:id sobject)}
-                              {:id (:id row)})
-
-        _      (th/db-insert! :file-tagged-object-thumbnail
-                              {:file-id (:id file)
-                               :object-id (thc/fmt-object-id {:file-id (:id file)
-                                                              :page-id (uuid/random)
-                                                              :frame-id (uuid/random)})
-                               :tag "frame"
-                               :media-id (:id sobject)})
-
-        output (tmp/tempfile :suffix ".penpot")]
-
-    (v1/export-files!
-     (-> th/*system*
-         (assoc ::bfc/file-ids #{(:id file)})
-         (assoc ::bfc/embed-assets false)
-         (assoc ::bfc/include-libraries false))
-     (io/output-stream output))
-
-    (let [result  (-> th/*system*
-                      (assoc ::bfc/project-id (:default-project-id profile))
-                      (assoc ::bfc/profile-id (:id profile))
-                      (assoc ::bfc/input output)
-                      (v1/import-files!))
-          new-id  (first (:file-ids result))
-          media   (first (th/db-query :file-media-object {:file-id new-id :deleted-at nil}))
-          thumb   (first (bfc/get-file-object-thumbnails th/*system* new-id))
-          storage (-> (:app.storage/storage th/*system*)
-                      (stt/configure-storage-backend))
-          obj1    (sto/get-object storage (:media-id media))
-          obj2    (sto/get-object storage (:media-id thumb))]
-
-      (t/is (= 1 (count (:file-ids result))))
-      (t/is (some? media))
-      (t/is (some? thumb))
-      (t/is (not= (:id obj1) (:id obj2)))
-      (t/is (= "file-media-object" (:bucket (meta obj1))))
-      (t/is (= "file-object-thumbnail" (:bucket (meta obj2))))
-      (t/is (= (sto/calculate-hash (sto/get-object-bytes storage obj1))
-               (sto/calculate-hash (sto/get-object-bytes storage obj2)))))))
+        {:keys [file row sobject storage]} (prepare-file-with-media-object profile)
+        file-id (:id file)
+        file    (bfc/get-file th/*system* file-id :realize? true)
+        id      (:id sobject)
+        thumb   {:object-id (thc/fmt-object-id {:file-id file-id
+                                                :page-id (uuid/random)
+                                                :frame-id (uuid/random)})
+                 :tag "frame"
+                 :media-id id}
+        object  {:id id :meta (dissoc (meta sobject) :bucket) :blob (sto/get-object-bytes storage sobject)}
+        bundle  (v1-archive [[(assoc file :thumbnails [thumb]) [(assoc row :thumbnail-id id)]]]
+                            [object])
+        result  (import-v1-bytes profile bundle)
+        new-id  (first (:file-ids result))
+        media   (first (th/db-query :file-media-object {:file-id new-id :deleted-at nil}))
+        thumb   (first (bfc/get-file-object-thumbnails th/*system* new-id))
+        obj1    (sto/get-object storage (:media-id media))
+        obj2    (sto/get-object storage (:media-id thumb))]
+    (t/is (= 1 (count (:file-ids result))))
+    (t/is (= (:media-id media) (:thumbnail-id media)))
+    (t/is (not= (:id obj1) (:id obj2)))
+    (t/is (= "file-media-object" (:bucket (meta obj1))))
+    (t/is (= "file-object-thumbnail" (:bucket (meta obj2))))
+    (t/is (= (sto/calculate-hash (sto/get-object-bytes storage obj1))
+             (sto/calculate-hash (sto/get-object-bytes storage obj2))))))
 
 (t/deftest import-binfile-v3-splits-object-shared-by-two-buckets
   ;; A media object that references an object of the `file-object-thumbnail`
@@ -5162,6 +5364,232 @@
     (t/is (= (sto/calculate-hash (sto/get-object-bytes storage obj1))
              (sto/calculate-hash (sto/get-object-bytes storage obj2))))))
 
+(t/deftest v1-raw-stream-is-disabled-before-decompression
+  (let [out (ByteArrayOutputStream.)]
+    (binding [v1/*position* (atom 0)]
+      (v1/write-header! out :v1))
+    (binding [cf/flags (disj cf/flags :binfile-v1-import)
+              v1/*position* (atom 0)]
+      (let [error (try (v1/read-import! {::bfc/input (ByteArrayInputStream. (.toByteArray out))})
+                       nil
+                       (catch Exception cause cause))]
+        (t/is (= :validation (:type (ex-data error))))
+        (t/is (= :binfile-v1-disabled (:code (ex-data error))))))))
+
+(t/deftest v1-detection-rejects-a-bad-header-as-invalid
+  (let [bytes (ByteArrayInputStream. (byte-array [1 2 3]))]
+    (binding [cf/flags (disj cf/flags :binfile-v1-import)]
+      (t/is (= :invalid-penpot-file
+               (try (v1/read-import! {::bfc/input bytes})
+                    (catch Exception cause (th/ex-code cause))))))))
+
+(t/deftest v1-detection-rejects-an-unsupported-version-before-the-gate
+  (let [out (ByteArrayOutputStream.)]
+    (binding [v1/*position* (atom 0)]
+      (v1/write-header! out :v2))
+    (binding [cf/flags (disj cf/flags :binfile-v1-import)]
+      (t/is (= :unsupported-version
+               (try (v1/read-import! {::bfc/input (ByteArrayInputStream. (.toByteArray out))})
+                    (catch Exception cause (th/ex-code cause))))))))
+
+(defn- v1-local-media-fixture
+  []
+  (let [profile (th/create-profile* 1)
+        {:keys [file row sobject storage]} (prepare-file-with-media-object profile)
+        file    (bfc/get-file th/*system* (:id file) :realize? true)
+        page-id (get-in file [:data :pages 0])
+        img-id  (uuid/next)
+        image   {:id (:id row) :width (:width row) :height (:height row) :mtype (:mtype row)}
+        shape   (cts/setup-shape {:id img-id :name "SVG image" :type :rect
+                                  :frame-id uuid/zero :parent-id uuid/zero
+                                  :width 20 :height 20 :x 0 :y 0
+                                  :svg-viewbox {:x 0 :y 0 :width 20 :height 20}
+                                  :metadata image :fills [{:fill-image image}]})
+        file    (-> file
+                    (assoc-in [:data :pages-index page-id :objects img-id] shape)
+                    (update-in [:data :pages-index page-id :objects uuid/zero :shapes] conj img-id))]
+    {:profile profile :pair [file [row]] :shape-path [:data :pages-index page-id :objects img-id]
+     :object {:id (:id sobject) :meta (meta sobject) :blob (sto/get-object-bytes storage sobject)}}))
+
+(def ^:private nested-fill-migration "0013-clear-invalid-strokes-and-fills")
+
+(defn- check-imported-fill
+  [file-id shape-path original]
+  (let [file    (bfc/get-file th/*system* file-id :realize? true :read-only? true)
+        image   (get-in file (into shape-path [:fills 0 :fill-image]))
+        row     (th/db-get :file-media-object {:id (:id image)})
+        storage (sto/resolve th/*system*)
+        stored  (some->> (:media-id row) (sto/get-object storage))]
+    (t/is (uuid? (:id image)))
+    (t/is (contains? (:migrations file) nested-fill-migration))
+    (t/is (= file-id (:file-id row)))
+    (t/is (some? stored))
+    (when stored
+      (t/is (= (sto/calculate-hash (:blob original))
+               (sto/calculate-hash (sto/get-object-bytes storage stored)))))))
+
+(t/deftest v1-import-preserves-a-legacy-nested-fill-with-a-text-id
+  (let [{:keys [profile pair shape-path object]} (v1-local-media-fixture)
+        [file rows] pair
+        file    (-> file
+                    (update :migrations disj nested-fill-migration)
+                    (update-in (conj shape-path :fills)
+                               (fn [fills]
+                                 [{:fills (update-in fills [0 :fill-image :id] str)}])))
+        archive (v1-archive [[file rows]] [object])
+        id      (first (:file-ids (import-v1-bytes profile archive)))]
+    (check-imported-fill id shape-path object)))
+
+(t/deftest v3-import-preserves-a-legacy-nested-fill-with-a-text-id
+  (let [{:keys [profile pair shape-path object]} (v1-local-media-fixture)
+        file    (first pair)
+        [_ _ page-id _ shape-id] shape-path
+        base    (str "files/" (:id file))
+        update-entry
+        (fn [entries path f]
+          (update entries path #(cjson/encode (f (read-json-entry %)))))
+        _       (db/tx-run! th/*system* #(bfc/update-file! % file))
+        input   (export-to-zip (:id file))
+        archive (-> (read-zip-entries input)
+                    (update-entry (str base ".json")
+                                  #(update % :migrations (fn [ids] (into [] (remove #{nested-fill-migration}) ids))))
+                    (update-entry (str base "/pages/" page-id "/" shape-id ".json")
+                                  #(update % :fills (fn [fills] [{:fills fills}])))
+                    (write-zip-entries))]
+    (try
+      ;; Keep the normal migration baseline except for the migration under test.
+      (let [id (first (:file-ids (import-zip profile archive)))]
+        (check-imported-fill id shape-path object))
+      (finally
+        (fs/delete input)
+        (fs/delete archive)))))
+
+(t/deftest v1-repeated-media-ids-belong-to-each-pair
+  (let [{:keys [profile pair shape-path object]} (v1-local-media-fixture)
+        [file [row]] pair
+        owner   (uuid/next)
+        row     (assoc row :file-id owner :deleted-at (ct/now) :thumbnail-id (uuid/next))
+        second  (assoc file :id (:id row) :name "Other consumer" :deleted-at (ct/now))
+        archive (v1-archive [[file [row]] [second [row]]] [object object])
+        ids     (:file-ids (import-v1-bytes profile archive))
+        rows    (mapv #(first (th/db-query :file-media-object {:file-id %})) ids)]
+    (t/is (= 2 (count ids)))
+    (t/is (= ids (mapv :file-id rows)))
+    (t/is (= 2 (count (into #{} (map :id) rows))))
+    (t/is (every? #(not= (:id row) (:id %)) rows))
+    (t/is (= [(:id object) (:id object)] (mapv :media-id rows)))
+    (doseq [[file-id media] (map vector ids rows)]
+      (let [imported (assert-initial-base file-id)
+            shape    (get-in imported shape-path)
+            catalog  (get-in imported [:data :media (:id media)])]
+        (t/is (nil? (:deleted-at imported)))
+        (t/is (= (:id media) (get-in shape [:metadata :id]) (get-in shape [:fills 0 :fill-image :id])))
+        (t/is (= (select-keys media [:id :file-id :media-id])
+                 (select-keys catalog [:id :file-id :media-id])))
+        (t/is (nil? (:thumbnail-id media)))
+        (t/is (not (contains? catalog :thumbnail-id)))
+        (t/is (nil? (:deleted-at media)))
+        (t/is (nil? (:deleted-at catalog)))))))
+
+(t/deftest v1-media-record-from-another-pair-does-not-repair-the-file
+  (let [{:keys [profile pair object]} (v1-local-media-fixture)
+        [file rows] pair
+        second  (assoc file :id (uuid/next) :name "Other consumer")
+        archive (v1-archive [[file rows] [second []]] [object])]
+    (t/is (= :inconsistent-penpot-file
+             (try (import-v1-bytes profile archive)
+                  (catch Exception cause (th/ex-code cause)))))
+    (t/is (= [(:id file)] (mapv :id (th/db-query :file {:project-id (:default-project-id profile)}))))
+    (t/is (= (mapv :id rows) (mapv :id (th/db-exec! ["SELECT id FROM file_media_object"]))))
+    (t/is (empty? (th/db-exec! ["SELECT file_id FROM file_library_rel"])))))
+
+(t/deftest v1-rejects-conflicting-storage-copies
+  (let [{:keys [profile pair object]} (v1-local-media-fixture)
+        archive (v1-archive [pair] [object (assoc object :meta (dissoc (:meta object) :hash)
+                                                  :blob (.getBytes "other bytes" "UTF-8"))])]
+    (t/is (= :inconsistent-penpot-file
+             (try (import-v1-bytes profile archive)
+                  (catch Exception cause (th/ex-code cause)))))))
+
+(t/deftest v1-rejects-a-catalog-key-with-a-different-embedded-id
+  (let [{:keys [profile pair object]} (v1-local-media-fixture)
+        [file [row]] pair
+        invalid (assoc-in file [:data :media (:id row) :id] (uuid/next))
+        archive (v1-archive [[invalid [row]]] [object])]
+    (t/is (= :inconsistent-penpot-file
+             (try (import-v1-bytes profile archive)
+                  (catch Exception cause (th/ex-code cause)))))))
+
+(t/deftest v1-rejects-conflicting-local-image-records
+  (let [{:keys [profile pair object]} (v1-local-media-fixture)
+        [file [row]] pair
+        archive (v1-archive [[file [row (assoc row :media-id (uuid/next))]]] [object])]
+    (t/is (= :inconsistent-penpot-file
+             (try (import-v1-bytes profile archive)
+                  (catch Exception cause (th/ex-code cause)))))))
+
+(t/deftest v1-does-not-infer-an-original-from-the-destination-storage
+  (let [{:keys [profile pair]} (v1-local-media-fixture)
+        archive (v1-archive [pair] [])]
+    (t/is (= :inconsistent-penpot-file
+             (try (import-v1-bytes profile archive)
+                  (catch Exception cause (th/ex-code cause)))))))
+
+(t/deftest v1-does-not-synthesize-a-catalog-only-record
+  (let [{:keys [profile pair shape-path object]} (v1-local-media-fixture)
+        [file _] pair
+        file    (update-in file shape-path dissoc :svg-viewbox :metadata :fills)
+        archive (v1-archive [[file []]] [object])]
+    (t/is (= :inconsistent-penpot-file
+             (try (import-v1-bytes profile archive)
+                  (catch Exception cause (th/ex-code cause)))))))
+
+(t/deftest v1-rejects-short-storage-blocks
+  (let [{:keys [profile pair object]} (v1-local-media-fixture)
+        archive (v1-archive [pair] [(assoc object :size (inc (alength ^bytes (:blob object))))])]
+    (t/is (= :invalid-penpot-file
+             (try (import-v1-bytes profile archive)
+                  (catch Exception cause (th/ex-code cause)))))))
+
+(t/deftest v1-cannot-omit-a-damaged-declared-image-thumbnail
+  (let [{:keys [profile pair object]} (v1-local-media-fixture)
+        [file [row]] pair
+        thumbnail-id (uuid/next)
+        thumbnail    {:id thumbnail-id :meta {:content-type "image/png"}
+                      :size 4 :blob (byte-array [0 1])}
+        archive      (v1-archive [[file [(assoc row :thumbnail-id thumbnail-id)]]]
+                                 [object thumbnail])]
+    (t/is (= :invalid-penpot-file
+             (try (import-v1-bytes profile archive)
+                  (catch Exception cause (th/ex-code cause)))))))
+
+(t/deftest v1-rejects-out-of-order-sections
+  (let [profile (th/create-profile* 1)
+        bytes   (ByteArrayOutputStream.)]
+    (binding [v1/*position* (atom 0)]
+      (v1/write-header! bytes :v1)
+      (with-open [out (DataOutputStream. (ZstdOutputStream. bytes))]
+        (v1/write-label! out :v1/files)))
+    (t/is (= :unexpected-label
+             (try (import-v1-bytes profile (.toByteArray bytes))
+                  (catch Exception cause (th/ex-code cause)))))))
+
+(t/deftest v1-rejects-short-storage-blocks-that-use-a-temp-file
+  (let [{:keys [profile pair object]} (v1-local-media-fixture)
+        archive (v1-archive [pair] [(assoc object :size (inc (alength ^bytes (:blob object))))])]
+    (with-redefs [bfc/temp-file-threshold 16]
+      (t/is (= :invalid-penpot-file
+               (try (import-v1-bytes profile archive)
+                    (catch Exception cause (th/ex-code cause))))))))
+
+(t/deftest v1-validates-the-end-of-the-compressed-frame
+  (let [{:keys [profile pair object]} (v1-local-media-fixture)
+        archive (v1-archive [pair] [object])
+        cut     (java.util.Arrays/copyOf ^bytes archive (int (- (alength ^bytes archive) 4)))]
+    (t/is (= :invalid-penpot-file
+             (try (import-v1-bytes profile cut)
+                  (catch Exception cause (th/ex-code cause)))))))
+
 (defn- v1-sobjects-input
   "Build a minimal :v1/sobjects section body: an ids vector followed by
   one (uuid, metadata, blob) triple per id, using the same writers the
@@ -5179,8 +5607,8 @@
 
 (defn- read-v1-sobjects
   "Run the :v1/sobjects import section over `objects` with the given
-  media and thumbnail rows and file-id index already in the state."
-  [objects media thumbnails index]
+  media and thumbnail rows already in the state."
+  [objects media thumbnails]
   (let [input (v1-sobjects-input objects)]
     (db/tx-run! th/*system*
                 (fn [system]
@@ -5188,11 +5616,9 @@
                                    ::bfc/timestamp (ct/now)
                                    ::bfc/input (io/data-input-stream input)
                                    ::v1/section :v1/sobjects)]
-                    (binding [bfc/*state* (volatile! {:media media
-                                                      :thumbnails thumbnails
-                                                      :index index})
+                    (binding [bfc/*state* (volatile! {:media media :thumbnails thumbnails :index {}})
                               v1/*position* (atom 0)]
-                      (v1/read-section cfg)))))))
+                      (#'v1/read-section cfg)))))))
 
 (defn- count-storage-objects
   []
@@ -5208,8 +5634,7 @@
                         :meta {:content-type "image/png"}
                         :blob blob}]
                       []
-                      []
-                      {})
+                      [])
     (t/is (= before (count-storage-objects)))))
 
 (t/deftest import-binfile-v1-rejects-undefined-storage-reference
@@ -5220,7 +5645,7 @@
                     :file-id file-id
                     :media-id (uuid/random)}
         out        (try
-                     (read-v1-sobjects [] [media-item] [] {file-id (uuid/random)})
+                     (read-v1-sobjects [] [media-item] [])
                      :no-error
                      (catch Throwable e
                        (or (ex-data e) (some-> (ex-cause e) ex-data))))]

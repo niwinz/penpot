@@ -109,11 +109,17 @@
         ^Path full (fs/normalize (fs/join base path))]
     (fs/exists? full)))
 
+(defn- get-object-path
+  [backend id]
+  (let [^Path base (fs/path (::directory backend))
+        ^Path path (fs/path (impl/id->path id))]
+    (fs/normalize (fs/join base path))))
+
 (defmethod impl/readable-object? :fs
   [backend {:keys [id]}]
   (assert (valid-backend? backend) "expected a valid backend instance")
   (let [^Path base (fs/path (::directory backend))
-        ^Path full (fs/normalize (fs/join base (fs/path (impl/id->path id))))
+        ^Path full (get-object-path backend id)
         ^"[Ljava.nio.file.LinkOption;" options (make-array LinkOption 0)]
     (try
       (Files/readAttributes full BasicFileAttributes options)
@@ -122,12 +128,6 @@
         ;; A missing storage root is a backend failure, not a missing blob.
         (Files/readAttributes base BasicFileAttributes options)
         false))))
-
-(defn- get-object-path
-  [backend id]
-  (let [^Path base (fs/path (::directory backend))
-        ^Path path (fs/path (impl/id->path id))]
-    (fs/normalize (fs/join base path))))
 
 (defmethod impl/get-object-data :fs
   [backend {:keys [id]}]

@@ -23,6 +23,7 @@
    [app.features.file-changes :as fchanges]
    [app.features.file-lifecycle :as lifecycle]
    [app.features.file-migrations :as fmigr]
+   [app.features.file-snapshot-media :as snapshot-media]
    [app.msgbus :as mbus]
    [app.storage :as sto]
    [app.storage.impl :as-alias stimpl]
@@ -623,12 +624,28 @@
                   {::db/return-keys false})
       (pos? (db/get-update-count res)))))
 
+(defn prepare-restore-media
+  "Check physical media availability before acquiring the restore locks.
+  The restore must reread and authorize the locked state before publishing."
+  [cfg file-id snapshot-id can-read-source?]
+  (try
+    {:plan (snapshot-media/prepare cfg file-id
+                                   #(:data (get-snapshot % file-id snapshot-id))
+                                   can-read-source?)}
+    (catch InterruptedException cause
+      (throw cause))
+    (catch Exception cause
+      ;; The unlocked probe must not change the restore's visibility or
+      ;; error precedence. Report its failure only after locking the file
+      ;; and snapshot and rechecking the destination write permission.
+      {:error cause})))
+
 (defn restore
-  "Restore a default-branch snapshot in the caller's transaction and return the new vern.
+  "Restore a readable default-branch snapshot in the caller's transaction.
   With `:with-version-info`, include the restored snapshot's notification fields.
   Register the team invalidation of a live shared library on that commit."
   [{:keys [::db/conn ::mbus/msgbus] :as cfg} file-id snapshot-id
-   & {:keys [expected-revn with-version-info]}]
+   & {:keys [expected-revn with-version-info can-read-source? media-preflight]}]
   (let [lock-sql (str bfc/sql:get-minimal-file " FOR UPDATE OF f SKIP LOCKED")
         row      (db/exec-one! conn [lock-sql file-id])]
     (when-not row
@@ -660,11 +677,20 @@
           (sto/resolve cfg ::db/reuse-conn true)
 
           snapshot
-          (get-locked-snapshot cfg file-id snapshot-id :restore)]
+          (get-locked-snapshot cfg file-id snapshot-id :restore)
 
-      (fdata/validate-restore-fragments cfg file-id (:data snapshot))
+          fragments
+          (volatile! {})]
 
-      (let [;; If the snapshot has applied migrations stored, we reuse
+      (fdata/validate-restore-fragments cfg file-id (:data snapshot)
+                                        :on-fragment #(vswap! fragments assoc %1 %2))
+      (when-let [cause (:error media-preflight)]
+        (throw cause))
+      (let [{:keys [data relinked?]}
+            (snapshot-media/restore cfg file-id (:data snapshot) @fragments
+                                    can-read-source? (:plan media-preflight))
+
+            ;; If the snapshot has applied migrations stored, we reuse
             ;; them, if not, we take a safest set of migrations as
             ;; starting point. This is because, at the time of
             ;; implementing snapshots, migrations were not taken into
@@ -699,7 +725,7 @@
             (-> file
                 (clojure.core/update :revn inc)
                 (assoc :migrations migrations)
-                (assoc :data (:data snapshot))
+                (assoc :data data)
                 (assoc :vern vern)
                 (assoc :version (:version snapshot))
                 (assoc :has-media-trimmed false)
@@ -726,7 +752,9 @@
         (fdata/with-pointers cfg
           (bfc/update-file! cfg file ::bfc/reset-migrations? true))
 
-        (record-base cfg (fmigr/resolve-applied-migrations cfg file) snapshot-id nil)
+        (if relinked?
+          (record-current-base cfg file-id nil)
+          (record-base cfg (fmigr/resolve-applied-migrations cfg file) snapshot-id nil))
 
         ;; FIXME: this should be separated functions, we should not have
         ;; inline sql here.

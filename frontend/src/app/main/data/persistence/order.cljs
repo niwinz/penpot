@@ -218,10 +218,9 @@
            (or (not (contains? answer :media-relinked)) (boolean? media-relinked))
            (case kinds
              [:edit]
-             (if (contains? answer :repair)
-               (and (matches-repair-row? repair (peek written))
-                    (contains? #{:before-edit :after-edit} (:position repair)))
-               (not media-relinked))
+             (or (not (contains? answer :repair))
+                 (and (matches-repair-row? repair (peek written))
+                      (contains? #{:before-edit :after-edit} (:position repair))))
 
              ;; In-flight saves from a two-row backend retain their old proof.
              [:edit :repair]

@@ -467,6 +467,14 @@ msgstr "Duplicate"
 msgid "dashboard.duplicate-multi"
 msgstr "Duplicate %s files"
 
+#: src/app/main/data/dashboard.cljs
+msgid "dashboard.duplicate-media-unavailable"
+msgstr "These files could not be duplicated because some images are unavailable: %s."
+
+#: src/app/main/data/dashboard.cljs
+msgid "dashboard.duplicate-project-media-unavailable"
+msgstr "This project could not be duplicated because some images are unavailable."
+
 #: src/app/main/data/dashboard.cljs:573
 msgid "dashboard.duplicate-unsaved-changes"
 msgid_plural "dashboard.duplicate-unsaved-changes"
@@ -723,6 +731,13 @@ msgstr "Connect selected libraries"
 #: src/app/main/ui/dashboard/import.cljs:291
 msgid "dashboard.import.file-name-label"
 msgstr "File name"
+
+#: src/app/main/data/imports.cljs:120
+msgid "dashboard.import.import-error.binfile-v1-disabled"
+msgstr ""
+"This Penpot instance does not support .penpot files in v1 format. To "
+"convert this file, import it into a version or instance of Penpot that "
+"supports v1, then export it in v3 format."
 
 #: src/app/main/ui/dashboard/import.cljs:742
 msgid "dashboard.import.import-error.check-error"
@@ -6831,6 +6846,10 @@ msgstr "Image copied to the clipboard"
 msgid "workspace.clipboard.image-copy-failed"
 msgstr "Error copying image"
 
+#: src/app/main/data/workspace/clipboard.cljs
+msgid "workspace.clipboard.paste-images-failed"
+msgstr "Nothing was pasted because some images could not be copied."
+
 #: src/app/main/ui/workspace/colorpicker.cljs:447
 msgid "workspace.colorpicker.color-picker"
 msgstr "Pick color from screen"
@@ -10377,6 +10396,10 @@ msgstr "Before automatic repair, %s"
 #: src/app/main/ui/workspace/version_controls.cljs:60, src/app/main/ui/workspace/version_controls.cljs:64
 msgid "workspace.versions.restore-warning"
 msgstr "Do you want to restore this version?"
+
+#: src/app/main/data/workspace/versions.cljs:396
+msgid "workspace.versions.restore-media-unavailable"
+msgstr "This version could not be restored because some images are unavailable. Your current version has not changed."
 
 #: src/app/main/ui/workspace/sidebar.cljs:287
 msgid "workspace.versions.tab.actions"

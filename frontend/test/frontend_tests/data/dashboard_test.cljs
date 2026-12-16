@@ -118,6 +118,34 @@
                              :on-next #(swap! result (partial ptk/update %))))))
     (t/is (= (assoc copied :count 2 :is-pinned false) (get-in @result [:projects copy-id])))))
 
+(t/deftest ^:async a-project-with-unavailable-images-is-not-opened
+  (let [id      (uuid/next)
+        calls   (atom [])
+        success (atom [])
+        failure (atom [])
+        store   (ptk/store {:state {:projects {id {:id id :name "Source"}}}
+                            :on-error #(t/is false (str %))})
+        error   (ex-info "image unavailable" {:type :validation :code :duplicate-media-unavailable})]
+    (await
+     (mock/with-mocks*
+       {rp/cmd! (mock/stub (fn [cmd _]
+                             (swap! calls conj cmd)
+                             (rx/throw error)))
+        i18n/tr (fn ([key] key) ([key & _] key))}
+       (ptk/emit! store (dd/duplicate-project
+                         (with-meta {:id id :name "Source"}
+                           {:on-success #(swap! success conj %)
+                            :on-error (fn [cause]
+                                        (swap! failure conj cause)
+                                        (rx/empty))})))
+       (await (async/wait-for-store store #(some? (:notification @store)) "the project copy is rejected"))
+       (await (async/settle))
+       (t/is (= [:duplicate-project] @calls))
+       (t/is (empty? @success))
+       (t/is (= [error] @failure))
+       (t/is (= "dashboard.duplicate-project-media-unavailable"
+                (get-in @store [:notification :content])))))))
+
 (t/deftest moving-current-team-into-sso-organization-redirects
   (t/async done
     (let [team-id      (uuid/next)
@@ -342,6 +370,53 @@
        (await (async/wait-for #(seq @errors) "the copy fails"))
        (await (async/settle))
        (t/is (nil? (:notification @store)))))))
+
+(defn- check-partial-copy
+  [reject-first? unsaved?]
+  (let [available   (uuid/next)
+        unavailable (uuid/next)
+        copy-id     (uuid/next)
+        pending     (uuid/next)
+        failed$     (rx/subject)
+        copied$     (rx/subject)
+        sent        (atom #{})
+        errors      (atom [])
+        error       (ex-info "image unavailable" {:type :validation :code :duplicate-media-unavailable})
+        state       (cond-> {:files {}}
+                      unsaved? (assoc :persistence
+                                      {:queue (conj #queue [] pending)
+                                       :index {pending {:id pending :file-id available}}}))
+        store       (ptk/store {:state state :on-error #(swap! errors conj %)})
+        succeed     #(rx/push! copied$ {:id copy-id})
+        fail        #(rx/error! failed$ error)]
+    (mock/with-mocks*
+      {dps/force-persist-files-and-wait (mock/stub (fn [_ _] (rx/empty)))
+       rp/cmd! (mock/stub (fn [_ {:keys [file-id]}]
+                            (swap! sent conj file-id)
+                            (->> (if (= available file-id) copied$ failed$)
+                                 (rx/take 1)
+                                 (rx/observe-on :async))))
+       i18n/tr (fn [key & args] (str key (when (seq args) (str ":" (first args)))))}
+      (ptk/emit! store (dd/duplicate-files [{:id available :name "Available"}
+                                            {:id unavailable :name "Unavailable"}]))
+      (await (async/wait-for #(= #{available unavailable} @sent) "both copies are requested"))
+      (if reject-first? (fail) (succeed))
+      (await (async/settle))
+      (t/is (nil? (:notification @store)))
+      (if reject-first? (succeed) (fail))
+      (await (async/wait-for-store store #(some? (:notification @store)) "the dashboard reports the partial result"))
+      (let [content (get-in @store [:notification :content])]
+        (t/is (str/includes? content "dashboard.duplicate-media-unavailable:Unavailable"))
+        (t/is (= unsaved? (str/includes? content "dashboard.duplicate-unsaved-changes"))))
+      (t/is (= :warning (get-in @store [:notification :level])))
+      (t/is (contains? (:files @store) copy-id))
+      (t/is (empty? @errors)))))
+
+(t/deftest ^:async a-media-rejection-does-not-cancel-a-later-copy
+  (await (check-partial-copy true false)))
+
+(t/deftest ^:async a-media-rejection-keeps-an-earlier-copy-and-its-unsaved-warning
+  (await (check-partial-copy false true)))
 
 (defn- run-copy-link
   "Runs copy-link for the workspace of a new file with `to-clipboard`

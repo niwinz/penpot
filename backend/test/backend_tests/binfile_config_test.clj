@@ -8,8 +8,14 @@
   (:require
    [app.binfile.common :as bfc]
    [app.binfile.v3 :as v3]
+   [app.common.flags :as flags]
    [app.config :as cf]
    [clojure.test :as t]))
+
+(t/deftest legacy-v1-import-is-an-instance-opt-in
+  (t/is (contains? flags/all-flags :binfile-v1-import))
+  (t/is (not (contains? (flags/parse flags/default #{}) :binfile-v1-import)))
+  (t/is (contains? (flags/parse flags/default #{:enable-binfile-v1-import}) :binfile-v1-import)))
 
 (t/deftest import-limits-reach-the-importer
   (let [values {:binfile-import-max-text-entry-size 101

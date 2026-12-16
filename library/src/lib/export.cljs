@@ -9,6 +9,7 @@
   (:require
    [app.common.data :as d]
    [app.common.files.builder :as fb]
+   [app.common.files.media-refs :as media-refs]
    [app.common.files.tokens :as cfo]
    [app.common.json :as json]
    [app.common.media :as media]
@@ -21,6 +22,7 @@
    [app.common.types.shape :as types.shape]
    [app.common.types.tokens-lib :as types.tokens-lib]
    [app.common.types.typography :as types.typography]
+   [app.common.uuid :as uuid]
    [app.util.zip :as zip]
    [cuerdas.core :as str]
    [promesa.core :as p]))
@@ -28,7 +30,9 @@
 (def ^:private schema:file
   [:merge
    types.file/schema:file
-   [:map [:options {:optional true} types.file/schema:options]]])
+   [:map
+    [:options {:optional true} types.file/schema:options]
+    [:media-catalog {:optional true} [:vector ::sm/uuid]]]])
 
 (def ^:private encode-file
   (sm/encoder schema:file sm/json-transformer))
@@ -58,8 +62,8 @@
   (sm/encoder ctpg/schema:plugin-data sm/json-transformer))
 
 ;; Buckets that can appear inside a `.penpot` file. It is a subset of the
-;; backend `app.storage/valid-buckets`: `organization` and `tempfile` are
-;; runtime-only and never travel inside a file.
+;; backend `app.storage/valid-buckets`: `organization`, `tempfile`,
+;; `upload-session` and `job-resource` are runtime-only.
 (def ^:private valid-buckets
   #{"file-media-object"
     "team-font-variant"
@@ -111,7 +115,10 @@
   (cons
    (let [file (cond-> (select-keys file file-attrs)
                 (:options data)
-                (assoc :options (:options data)))]
+                (assoc :options (:options data))
+
+                (seq (:media data))
+                (assoc :media-catalog (vec (sort-by str (keys (:media data))))))]
      [(str "files/" id ".json")
       (delay (-> file encode-file json/encode))])
 
@@ -175,11 +182,6 @@
                         (cfo/ids->names tokens-lib)
                         json/encode))])))))
 
-(defn- generate-files-export-procs
-  [state]
-  (->> (vals (get state ::fb/files))
-       (mapcat generate-file-export-procs)))
-
 (defn- normalize-content-type
   [ctype]
   (when (string? ctype)
@@ -191,29 +193,85 @@
       (when-not (str/empty? clean)
         clean))))
 
-(defn- generate-media-export-procs
+(defn- make-archive-id-allocator
   [state]
-  (->> (get state ::fb/file-media)
-       (mapcat (fn [[file-media-id file-media]]
-                 (let [media-id (get file-media :media-id)
-                       media    (update (get-in state [::fb/media media-id])
-                                        :content-type normalize-content-type)
-                       blob     (get-in state [::fb/blobs media-id])]
-                   (list
-                    [(str "objects/" media-id (media/mtype->extension (:content-type media)))
-                     (delay (check-storage-object media)
-                            (get blob :blob))]
+  ;; Older importers index file, library, media and Storage IDs together.
+  (let [used (volatile! (into #{} (concat (keys (::fb/files state))
+                                          (keys (::fb/file-media-registrations state))
+                                          (keys (::fb/media state))
+                                          (mapcat identity (:relations state)))))]
+    (fn []
+      (loop [id (uuid/next)]
+        (if (contains? @used id)
+          (recur (uuid/next))
+          (do
+            (vswap! used conj id)
+            id))))))
 
-                    [(str "objects/" media-id ".json")
-                     (delay (-> media
-                                (check-storage-object)
-                                (encode-storage-object)
-                                (json/encode)))]
-                    [(str "files/" (:file-id file-media) "/media/" file-media-id ".json")
-                     (delay (-> file-media
-                                (dissoc :file-id)
-                                (encode-file-media)
-                                (json/encode)))]))))))
+(defn- register-storage-object
+  [state registry allocate-id source-id]
+  (let [substitute   (= ::substitute source-id)
+        blob         (get-in state [::fb/blobs source-id :blob])
+        source       (if substitute
+                       {:bucket "file-media-object" :content-type (:mtype media-refs/substitute-media)}
+                       (get-in state [::fb/media source-id]))
+        content-type (normalize-content-type (:content-type source))
+        key          (if substitute ::substitute blob)
+        cached       (.get ^js/Map registry key)]
+    (if-let [object (get cached content-type)]
+      (:id object)
+      (let [id       (allocate-id)
+            content  (if substitute (delay (media-refs/get-substitute-bytes)) (delay blob))
+            metadata (delay (-> (assoc source :id id :content-type content-type)
+                                (cond-> substitute (assoc :size (.-byteLength ^js @content)))
+                                (check-storage-object)))]
+        (.set ^js/Map registry key
+              (assoc cached content-type {:id id :content-type content-type
+                                          :content content :metadata metadata}))
+        id))))
+
+(defn- generate-storage-export-procs
+  [{:keys [id content-type content metadata]}]
+  (list [(str "objects/" id (media/mtype->extension content-type))
+         (delay @metadata @content)]
+        [(str "objects/" id ".json")
+         (delay (-> @metadata encode-storage-object json/encode))]))
+
+(defn- generate-file-media-export-procs
+  [rows]
+  (map (fn [{:keys [id file-id] :as row}]
+         [(str "files/" file-id "/media/" id ".json")
+          (delay (-> row (dissoc :file-id) encode-file-media json/encode))])
+       rows))
+
+(defn- normalize-file-media
+  [state allocate-id register-object local {:keys [id data] :as file}]
+  (let [{:keys [images catalog]}
+        (media-refs/get-reference-ids data)
+
+        ids
+        (into (into images catalog) (map :id) local)
+
+        archive-row
+        (fn [row]
+          (assoc row :id (allocate-id)
+                 :file-id id
+                 :media-id (register-object (:media-id row))))
+
+        [rows substitutes]
+        (reduce (fn [[rows substitutes :as result] source-id]
+                  (if-let [source (fb/get-file-media state id source-id)]
+                    [(assoc rows source-id (archive-row source)) substitutes]
+                    (if (contains? images source-id)
+                      (let [row (assoc media-refs/substitute-media
+                                       :media-id ::substitute :is-local true)]
+                        [(assoc rows source-id (archive-row row))
+                         (conj substitutes source-id)])
+                      result)))
+                [{} #{}]
+                ids)]
+    {:file (assoc file :data (media-refs/relink-references data rows substitutes))
+     :media (vals rows)}))
 
 (defn- generate-manifest-procs
   [state]
@@ -237,11 +295,26 @@
 
 (defn- generate-procs
   [state]
-  (let [state (deref state)]
+  (let [state           (deref state)
+        allocate-id     (make-archive-id-allocator state)
+        storage         (js/Map.)
+        register-object (partial register-storage-object state storage allocate-id)
+        local-media     (->> (vals (::fb/file-media-registrations state))
+                             (mapcat vals)
+                             (group-by :file-id))]
     (cons (generate-manifest-procs state)
           (concat
-           (generate-files-export-procs state)
-           (generate-media-export-procs state)))))
+           (mapcat (fn [file]
+                     (let [local (get local-media (:id file))
+                           {:keys [file media]} (normalize-file-media state allocate-id register-object local file)]
+                       (concat (generate-file-export-procs file)
+                               (generate-file-media-export-procs media))))
+                   (vals (::fb/files state)))
+           ;; File normalization registers objects before this sequence is realized.
+           (lazy-seq
+            (->> (js/Array.from (.values storage))
+                 (mapcat vals)
+                 (mapcat generate-storage-export-procs)))))))
 
 (def ^:private
   xf:add-proc-index

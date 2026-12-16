@@ -79,8 +79,8 @@
   "The message of an error that exceeded an import limit, or nil. Outside
   Penpot SaaS (no `:subscriptions` flag) an administrator can raise the
   limit, so the message says so."
-  [error]
-  (when-let [text (limit-text (if (map? error) error (ex-data error)))]
+  [data]
+  (when-let [text (limit-text data)]
     (if (contains? cf/flags :subscriptions)
       text
       (str text " " (tr "dashboard.import.limit-admin")))))
@@ -110,14 +110,18 @@
   (or (resolve-hint error) (tr "labels.error")))
 
 (defn- failure-message
-  "The message of the entries of a package whose import failed with
-  `error`. A limit error carries `:error-kind :limit`: its text is written
-  for the user, so the wizard shows it instead of its generic message. Any
-  other error gets `default`."
+  "The entry message for an import failure. Known errors carry an
+   `:error-kind` so the wizard shows the translated text in its summary.
+   Other errors get `default`."
   [error default]
-  (if-let [text (limit-message error)]
-    {:status :error :error text :error-kind :limit}
-    {:status :error :error default}))
+  (let [data (if (map? error) error (ex-data error))]
+    (if (= :binfile-v1-disabled (:code data))
+      {:status     :error
+       :error      (tr "dashboard.import.import-error.binfile-v1-disabled")
+       :error-kind :binfile-v1-disabled}
+      (if-let [text (limit-message data)]
+        {:status :error :error text :error-kind :limit}
+        {:status :error :error default}))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; READING A PACKAGE

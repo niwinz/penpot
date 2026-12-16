@@ -102,6 +102,44 @@
        (rx/ignore)
        (rx/catch #(rx/of (dclp/copy-error %)))))
 
+(defn- image-metadata?
+  [shape]
+  (and (map? (:metadata shape))
+       (or (cfh/image-shape? shape)
+           (and (= :rect (:type shape)) (some? (:svg-viewbox shape))))))
+
+(defn- get-props-media
+  [props]
+  (concat (keep :fill-image (:fills props))
+          (keep :stroke-image (:strokes props))))
+
+(defn- get-shape-media
+  [shape]
+  (concat (get-props-media shape)
+          (when (image-metadata? shape) [(:metadata shape)])
+          (when-let [image (:fill-image shape)] [image])
+          (when (cfh/text-shape? shape)
+            (into []
+                  (comp (mapcat :fills) (keep :fill-image))
+                  (txt/node-seq (:content shape))))))
+
+(defn- fetch-copy-image
+  [entry]
+  (let [url (cf/resolve-file-media entry)]
+    (->> (http/send! {:method :get :uri url :response-type :blob})
+         (rx/map :body)
+         (rx/mapcat wapi/read-file-as-data-url)
+         (rx/map #(assoc entry :data %)))))
+
+(defn- resolve-copy-images
+  [data]
+  (->> (d/index-by :id (:images data))
+       (vals)
+       (rx/from)
+       (rx/merge-map fetch-copy-image)
+       (rx/reduce conj #{})
+       (rx/map #(assoc data :images %))))
+
 (defn copy-selected
   []
   (letfn [(sort-selected [state data]
@@ -117,39 +155,10 @@
 
               (assoc data :selected selected)))
 
-          (fetch-image [entry]
-            (let [url (cf/resolve-file-media entry)]
-              (->> (http/send! {:method :get
-                                :uri url
-                                :response-type :blob})
-                   (rx/map :body)
-                   (rx/mapcat wapi/read-file-as-data-url)
-                   (rx/map #(assoc entry :data %)))))
-
-          ;; Prepare the shape object. Mainly needed for image shapes
-          ;; for retrieve the image data and convert it to the
-          ;; data-url.
           (prepare-object [objects parent-frame-id obj]
-            (let [obj     (maybe-translate obj objects parent-frame-id)
-                  ;; Texts can have different fills for pieces of the text
-                  imgdata (concat
-                           (->> (or (:position-data obj) [obj])
-                                (mapcat :fills)
-                                (keep :fill-image))
-                           (->> (:strokes obj)
-                                (keep :stroke-image))
-                           (when (cfh/image-shape? obj)
-                             [(:metadata obj)])
-                           (when (:fill-image obj)
-                             [(:fill-image obj)]))]
-
-              (if (seq imgdata)
-                (->> (rx/from imgdata)
-                     (rx/mapcat fetch-image)
-                     (rx/reduce conj [])
-                     (rx/map (fn [images]
-                               (assoc obj ::images images))))
-                (rx/of obj))))
+            (let [obj    (maybe-translate obj objects parent-frame-id)
+                  images (get-shape-media obj)]
+              (assoc obj ::images images)))
 
           (collect-variants [state shape]
             (let [page-id (:current-page-id state)
@@ -238,8 +247,9 @@
                       (p/create
                        (fn [resolve reject]
                          (->> (rx/from shapes)
-                              (rx/merge-map (partial prepare-object objects frame-id))
+                              (rx/map (partial prepare-object objects frame-id))
                               (rx/reduce (partial collect-data state) initial)
+                              (rx/mapcat resolve-copy-images)
                               (rx/map (partial sort-selected state))
                               (rx/map (partial advance-copies-from-state state selected))
                               (rx/map #(t/encode-str % {:type :json-verbose}))
@@ -253,8 +263,9 @@
                 ;; `ClipboardItem` after the version 116 is less common we could remove this.
                 ;; https://caniuse.com/?search=ClipboardItem
                 (->> (rx/from shapes)
-                     (rx/merge-map (partial prepare-object objects frame-id))
+                     (rx/map (partial prepare-object objects frame-id))
                      (rx/reduce (partial collect-data state) initial)
+                     (rx/mapcat resolve-copy-images)
                      (rx/map (partial sort-selected state))
                      (rx/map (partial advance-copies-from-state state selected))
                      (rx/map #(t/encode-str % {:type :json-verbose}))
@@ -268,7 +279,16 @@
 (declare ^:private paste-text)
 (declare ^:private paste-image)
 (declare ^:private paste-svg-text)
-(declare ^:private paste-shapes)
+(declare ^:private paste-shapes*)
+
+(defn- get-paste-target
+  [state]
+  {:file-id (:current-file-id state)
+   :page-id (:current-page-id state)
+   :load-id (:workspace-load-id state)
+   :vern (:vern (dsh/lookup-file state))
+   ;; Page initialization creates a fresh snapshot on each visit.
+   :page-view (:workspace-trimmed-page state)})
 
 (defn- v3-html-paste?
   [state]
@@ -290,7 +310,7 @@
 (defn- create-paste-from-blob
   "Paste handler for a clipboard blob. With `without-formatting`, text is pasted
    as a new text in the style new texts take."
-  [in-viewport? {:keys [replace? without-formatting]}]
+  [target in-viewport? {:keys [replace? without-formatting]}]
   (fn [blob]
     (let [type (.-type blob)]
       (cond
@@ -323,8 +343,8 @@
              (rx/mapcat
               (fn [pdata]
                 (case (:type pdata)
-                  :copied-props        (rx/of (paste-transit-props pdata))
-                  :copied-shapes       (rx/of (paste-transit-shapes pdata))
+                  :copied-props        (rx/of (paste-transit-props target pdata))
+                  :copied-shapes       (rx/of (paste-transit-shapes target pdata))
                   :copied-path-content (rx/of (path-cp/paste-nodes-as-shape (:content pdata)))
                   (rx/empty)))))
 
@@ -350,6 +370,15 @@
        (some? (get objects uuid/zero))
        (some? (:shapes (get objects uuid/zero)))))
 
+(defn- paste-target-current?
+  [state target]
+  (let [current (get-paste-target state)]
+    (and (= target current)
+         (identical? (:page-view target) (:page-view current))
+         (not (get-in state [:workspace-global :read-only?]))
+         (not (dch/restore-edit-blocked? state (:file-id target)))
+         (page-ready? (dsh/lookup-page-objects state)))))
+
 (defn paste-from-clipboard
   "Paste from the Clipboard API. `replace?` swaps the selected shapes;
    `without-formatting` gives pasted text the new-text style (v3 editor only)."
@@ -359,14 +388,15 @@
      ptk/WatchEvent
      (watch [_ state _]
        (if (page-ready? (dsh/lookup-page-objects state))
-         (->> (clipboard/from-navigator (clipboard-options state))
-              (rx/mapcat (create-paste-from-blob
-                          false
-                          {:replace?           (boolean replace?)
-                           :without-formatting (and (boolean without-formatting)
-                                                    (features/active-feature? state "text-editor-wasm/v1"))}))
-              (rx/take 1)
-              (rx/catch on-clipboard-permission-error))
+         (let [target (get-paste-target state)]
+           (->> (clipboard/from-navigator (clipboard-options state))
+                (rx/mapcat (create-paste-from-blob
+                            target false
+                            {:replace?           (boolean replace?)
+                             :without-formatting (and (boolean without-formatting)
+                                                      (features/active-feature? state "text-editor-wasm/v1"))}))
+                (rx/take 1)
+                (rx/catch on-clipboard-permission-error)))
          (rx/empty))))))
 
 (defn paste-from-event
@@ -384,8 +414,9 @@
         ;; Pastes arriving before the page is loaded are ignored as well.
         (if (or is-editing? (not (page-ready? objects)))
           (rx/empty)
-          (->> (clipboard/from-synthetic-clipboard-event event (clipboard-options state))
-               (rx/mapcat (create-paste-from-blob in-viewport? nil))))))))
+          (let [target (get-paste-target state)]
+            (->> (clipboard/from-synthetic-clipboard-event event (clipboard-options state))
+                 (rx/mapcat (create-paste-from-blob target in-viewport? nil)))))))))
 
 (defn copy-selected-svg
   []
@@ -471,29 +502,7 @@
   (ptk/reify ::copy-selected-props
     ptk/WatchEvent
     (watch [_ state _]
-      (letfn [(fetch-image [entry]
-                (let [url (cf/resolve-file-media entry)]
-                  (->> (http/send! {:method :get
-                                    :uri url
-                                    :response-type :blob})
-                       (rx/map :body)
-                       (rx/mapcat wapi/read-file-as-data-url)
-                       (rx/map #(assoc entry :data %)))))
-
-              (resolve-images [data]
-                (let [images
-                      (concat
-                       (->> data :props :fills (keep :fill-image))
-                       (->> data :props :strokes (keep :stroke-image)))]
-
-                  (if (seq images)
-                    (->> (rx/from images)
-                         (rx/mapcat fetch-image)
-                         (rx/reduce conj #{})
-                         (rx/map #(assoc data :images %)))
-                    (rx/of data))))
-
-              (on-copy-error [cause]
+      (letfn [(on-copy-error [cause]
                 (rx/of (dclp/copy-error cause)))]
 
         (let [selected (dsh/lookup-selected state)]
@@ -514,7 +523,7 @@
                                  :features features
                                  :version version
                                  :props props
-                                 :images #{}}]
+                                 :images (set (get-props-media props))}]
 
                   ;; The clipboard API doesn't handle well asynchronous calls because it expects to use
                   ;; the clipboard in an user interaction. If you do an async call the callback is outside
@@ -526,8 +535,7 @@
                     (let [resolve-data-promise
                           (p/create
                            (fn [resolve reject]
-                             (->> (rx/of copy-data)
-                                  (rx/mapcat resolve-images)
+                             (->> (resolve-copy-images copy-data)
                                   (rx/map #(t/encode-str % {:type :json-verbose}))
                                   (rx/map #(wapi/create-blob % "text/plain"))
                                   (rx/subs! resolve reject))))]
@@ -538,8 +546,7 @@
                     ;; FIXME: this is to support Firefox versions below 116 that don't support
                     ;; `ClipboardItem` after the version 116 is less common we could remove this.
                     ;; https://caniuse.com/?search=ClipboardItem
-                    (->> (rx/of copy-data)
-                         (rx/mapcat resolve-images)
+                    (->> (resolve-copy-images copy-data)
                          (rx/mapcat #(clipboard/to-clipboard (t/encode-str % {:type :json-verbose})))
                          (rx/ignore)
                          (rx/catch on-copy-error))))))))))))
@@ -550,10 +557,7 @@
     ptk/WatchEvent
     (watch [_ state _]
       (when-not (-> state :workspace-global :read-only?)
-        (letfn [(decode-entry [entry]
-                  (-> entry t/decode-str paste-transit-props))
-
-                (on-error [cause]
+        (letfn [(on-error [cause]
                   (if-let [message (clipboard/error-message cause)]
                     (rx/of (ntf/show {:content message
                                       :type :toast
@@ -566,11 +570,12 @@
                         (rx/empty)))))]
 
           (if (page-ready? (dsh/lookup-page-objects state))
-            (->> (clipboard/from-navigator (clipboard-options state))
-                 (rx/mapcat #(.text %))
-                 (rx/map decode-entry)
-                 (rx/take 1)
-                 (rx/catch on-error))
+            (let [target (get-paste-target state)]
+              (->> (clipboard/from-navigator (clipboard-options state))
+                   (rx/mapcat #(.text %))
+                   (rx/map #(paste-transit-props target (t/decode-str %)))
+                   (rx/take 1)
+                   (rx/catch on-error)))
             (rx/empty)))))))
 
 (defn- selected-frame? [state]
@@ -633,168 +638,201 @@
 (def paste-data-valid?
   (sm/lazy-validator schema:paste-data))
 
+(defn- paste-media-failed
+  [target]
+  (ptk/reify ::paste-media-failed
+    ptk/WatchEvent
+    (watch [_ state _]
+      (if (paste-target-current? state target)
+        (rx/of (ntf/warn (tr "workspace.clipboard.paste-images-failed")))
+        (rx/empty)))))
+
+(defn- media-unavailable
+  []
+  (ex/error :type :validation :code :clipboard-media-unavailable))
+
+(defn- upload-paste-media
+  [file-id ids images]
+  (rx/defer
+   (fn []
+     (let [images (->> images
+                       (filter #(and (string? (:data %)) (wapi/data-uri? (:data %))))
+                       (d/index-by :id))
+           parts  (mapv (fn [id]
+                          (let [{:keys [name data]} (get images id)]
+                            (when-not (and (uuid? id) (some? data))
+                              (throw (media-unavailable)))
+                            (let [blob (wapi/data-uri->blob data)]
+                              (when-not (pos? (.-size ^js blob))
+                                (throw (media-unavailable)))
+                              [id {:name name :file-id file-id :content blob :is-local true}])))
+                        ids)]
+       (->> (rx/from parts)
+            (rx/merge-map (fn [[id params]]
+                            (->> (rp/cmd! :upload-file-media-object params)
+                                 (rx/map (fn [row]
+                                           (let [new-id (:id row)]
+                                             (when-not (uuid? new-id)
+                                               (throw (media-unavailable)))
+                                             [id new-id]))))))
+            (rx/reduce conj {})
+            (rx/map (fn [media-idx]
+                      (when-not (= (count ids) (count media-idx))
+                        (throw (media-unavailable)))
+                      media-idx)))))))
+
+(defn- prepare-paste-media
+  [target ids images on-ready]
+  (ptk/reify ::prepare-paste-media
+    ptk/WatchEvent
+    (watch [_ state _]
+      (cond
+        (not (paste-target-current? state target))
+        (rx/empty)
+
+        (empty? ids)
+        (rx/of (on-ready {}))
+
+        :else
+        (->> (upload-paste-media (:file-id target) ids images)
+             (rx/map on-ready)
+             (rx/catch (fn [_] (rx/of (paste-media-failed target)))))))))
+
 (defn- paste-transit-shapes
-  [{:keys [images] :as pdata}]
-  (letfn [(upload-media [file-id imgpart]
-            (->> (http/send! {:uri (:data imgpart)
-                              :response-type :blob
-                              :method :get})
-                 (rx/map :body)
-                 (rx/map
-                  (fn [blob]
-                    {:name (:name imgpart)
-                     :file-id file-id
-                     :content blob
-                     :is-local true}))
-                 (rx/mapcat (partial rp/cmd! :upload-file-media-object))
-                 (rx/map #(assoc % :prev-id (:id imgpart)))))]
-
-    (ptk/reify ::paste-transit-shapes
-      ptk/WatchEvent
-      (watch [_ state _]
-        (let [file-id  (:current-file-id state)
-              features (get state :features)]
-
+  [target {:keys [images] :as pdata}]
+  (ptk/reify ::paste-transit-shapes
+    ptk/WatchEvent
+    (watch [_ state _]
+      (if (paste-target-current? state target)
+        (do
           (when-not (paste-data-valid? pdata)
             (ex/raise :type :validation
                       :code :invalid-paste-data
-                      :hibt "invalid paste data found"))
+                      :hint "invalid paste data found"))
+          (cfeat/check-paste-features! (:features state) (:features pdata))
+          (if (= (:file-id target) (:file-id pdata))
+            (rx/of (paste-shapes* pdata target {}))
+            (let [ids (into #{} (comp (mapcat get-shape-media) (keep :id)) (vals (:objects pdata)))]
+              (rx/of (prepare-paste-media target ids images #(paste-shapes* pdata target %))))))
+        (rx/empty)))))
 
-          (cfeat/check-paste-features! features (:features pdata))
+(defn- remap-image
+  [data media-idx attr]
+  (if-let [id (get media-idx (get-in data [attr :id]))]
+    (assoc-in data [attr :id] id)
+    data))
 
-          (if (page-ready? (dsh/lookup-page-objects state))
-            (case (:type pdata)
-              :copied-shapes
-              (if (= file-id (:file-id pdata))
-                (let [pdata (assoc pdata :images [])]
-                  (rx/of (paste-shapes pdata)))
-                (->> (rx/from images)
-                     (rx/merge-map (partial upload-media file-id))
-                     (rx/reduce conj [])
-                     (rx/map #(assoc pdata :images %))
-                     (rx/map paste-shapes)))
-              nil)
-            (rx/empty)))))))
+(defn- remap-images
+  [media-idx attr entries]
+  (mapv #(remap-image % media-idx attr) entries))
+
+(defn- remap-prop-images
+  [props media-idx]
+  (-> props
+      (d/update-when :fills (partial remap-images media-idx :fill-image))
+      (d/update-when :strokes (partial remap-images media-idx :stroke-image))))
+
+(defn- ownership-query-unavailable?
+  [cause]
+  (let [{:keys [status type] :as data} (ex-data cause)]
+    ;; Only the structured response for an unknown method means
+    ;; the server predates this query.
+    (and (= 404 status) (= :not-found type) (not (contains? data :code)))))
+
+(defn- get-owned-media
+  [file-id ids]
+  (->> (rx/from (partition-all 100 ids))
+       (rx/merge-map
+        (fn [batch]
+          (let [params (with-meta {:file-id file-id :ids (str/join "," batch)} {::rp/cache "no-store"})]
+            (->> (rp/cmd! :get-owned-file-media-ids params)
+                 (rx/map (fn [owned]
+                           (when-not (and (vector? owned) (every? uuid? owned))
+                             (throw (media-unavailable)))
+                           (filter (set batch) owned)))
+                 (rx/catch (fn [cause]
+                             (if (ownership-query-unavailable? cause)
+                               (rx/of [])
+                               (rx/throw cause))))))))
+       (rx/reduce into #{})))
+
+(defn- apply-paste-props
+  [target selected props]
+  (ptk/reify ::apply-paste-props
+    ptk/WatchEvent
+    (watch [_ state _]
+      (if (paste-target-current? state target)
+        (let [objects  (dsh/lookup-page-objects state)
+              text-ids (into []
+                             (comp (map (d/getf objects))
+                                   (filter cfh/text-shape?)
+                                   (remove #(= :fixed (:grow-type %)))
+                                   (map :id))
+                             selected)
+              undo-id  (js/Symbol)]
+          ;; Start undo only once media is ready and include the WASM text resize.
+          (rx/of (dwu/start-undo-transaction undo-id)
+                 (dwsh/update-shapes selected
+                                     (fn [shape objects] (cts/patch-props shape props objects))
+                                     {:with-objects? true :page-id (:page-id target)})
+                 (ptk/data-event :layout/update {:ids selected})
+                 (if (and (features/active-feature? state "render-wasm/v1") (seq text-ids))
+                   (dwwt/resize-wasm-text-all text-ids {:undo-id undo-id})
+                   (dwu/commit-undo-transaction undo-id))))
+        (rx/empty)))))
 
 (defn- paste-transit-props
-  [pdata]
+  [target {:keys [props images] :as pdata}]
+  (ptk/reify ::paste-transit-props
+    ptk/WatchEvent
+    (watch [_ state _]
+      (if (and (= :copied-props (:type pdata))
+               (paste-data-valid? pdata)
+               (paste-target-current? state target))
+        (do
+          (cfeat/check-paste-features! (:features state) (:features pdata))
+          (let [ids      (into #{} (keep :id) (get-props-media props))
+                selected (dsh/lookup-selected state)]
+            (cond
+              (empty? ids)
+              (rx/of (apply-paste-props target selected props))
 
-  (letfn [(upload-media [file-id imgpart]
-            (->> (http/send! {:uri (:data imgpart)
-                              :response-type :blob
-                              :method :get})
-                 (rx/map :body)
-                 (rx/map
-                  (fn [blob]
-                    {:name (:name imgpart)
-                     :file-id file-id
-                     :content blob
-                     :is-local true}))
-                 (rx/mapcat (partial rp/cmd! :upload-file-media-object))
-                 (rx/map #(vector (:id imgpart) %))))
+              (not (every? uuid? ids))
+              (rx/of (paste-media-failed target))
 
-          (update-image-data
-            [pdata media-map]
-            (update
-             pdata :props
-             (fn [props]
-               (-> props
-                   (d/update-when
-                    :fills
-                    (fn [fills]
-                      (mapv (fn [fill]
-                              (cond-> fill
-                                (some? (:fill-image fill))
-                                (update-in [:fill-image :id] #(get media-map % %))))
-                            fills)))
-                   (d/update-when
-                    :strokes
-                    (fn [strokes]
-                      (mapv (fn [stroke]
-                              (cond-> stroke
-                                (some? (:stroke-image stroke))
-                                (update-in [:stroke-image :id] #(get media-map % %))))
-                            strokes)))))))
+              :else
+              (->> (get-owned-media (:file-id target) ids)
+                   (rx/map
+                    (fn [owned]
+                      (prepare-paste-media
+                       target (set/difference ids owned) images
+                       #(apply-paste-props target selected (remap-prop-images props %)))))
+                   (rx/catch (fn [_] (rx/of (paste-media-failed target))))))))
+        (rx/empty)))))
 
-          (upload-images
-            [file-id pdata]
-            (->> (rx/from (:images pdata))
-                 (rx/merge-map (partial upload-media file-id))
-                 (rx/reduce conj {})
-                 (rx/map (partial update-image-data pdata))))]
-
-    (ptk/reify ::paste-transit-props
-      ptk/WatchEvent
-      (watch [_ state _]
-        (let [features (get state :features)
-              objects  (dsh/lookup-page-objects state)
-              selected (dsh/lookup-selected state)
-
-              ;; With WASM, pasted props change the text content but not the
-              ;; selrect, so auto-grow text shapes need an explicit relayout.
-              text-ids (into []
-                             (comp (filter #(cfh/text-shape? (get objects %)))
-                                   (filter #(not= :fixed (:grow-type (get objects %)))))
-                             selected)]
-
-          (when (paste-data-valid? pdata)
-            (cfeat/check-paste-features! features (:features pdata))
-            (case (:type pdata)
-              :copied-props
-              ;; Wrap in a single undo transaction so the async wasm text
-              ;; resize is bundled with the props change (one undo step).
-              (let [undo-id       (js/Symbol)
-                    resize-texts? (and (features/active-feature? state "render-wasm/v1")
-                                       (seq text-ids))]
-                (rx/concat
-                 (rx/of (dwu/start-undo-transaction undo-id))
-                 (->> (rx/of pdata)
-                      (rx/mapcat (partial upload-images (:current-file-id state)))
-                      (rx/map
-                       #(dwsh/update-shapes
-                         selected
-                         (fn [shape objects] (cts/patch-props shape (:props pdata) objects))
-                         {:with-objects? true})))
-                 (rx/of (ptk/data-event :layout/update {:ids selected}))
-                 (if resize-texts?
-                   (rx/of (dwwt/resize-wasm-text-all text-ids {:undo-id undo-id}))
-                   (rx/of (dwu/commit-undo-transaction undo-id)))))
-              ;;
-              (rx/empty))))))))
-
-(defn paste-shapes
-  [{in-viewport? :in-viewport :as pdata}]
-  (letfn [(translate-media [mdata media-idx attr]
-            (let [id   (-> (get mdata attr) :id)
-                  mobj (get media-idx id)]
-              (if mobj
-                (update mdata attr assoc :id (:id mobj))
-                mdata)))
-
-          (add-obj? [chg]
+(defn- paste-shapes*
+  [{in-viewport? :in-viewport :as pdata} target media-idx]
+  (letfn [(add-obj? [chg]
             (= (:type chg) :add-obj))
 
-          (process-rchange-shape [obj media-idx]
-            (let [translate-fill-image   #(translate-media % media-idx :fill-image)
-                  translate-stroke-image #(translate-media % media-idx :stroke-image)
-                  translate-fills        #(mapv translate-fill-image %)
-                  translate-strokes      #(mapv translate-stroke-image %)
-                  process-text-node      #(d/update-when % :fills translate-fills)]
-
-              (-> obj
-                  (update :fills translate-fills)
-                  (update :strokes translate-strokes)
-                  (cond-> (cfh/image-shape? obj)
-                    (translate-media media-idx :metadata))
-                  (d/update-when :content #(txt/transform-nodes process-text-node %))
-                  ;; Removes the position-data so it's regenerated
-                  (dissoc :position-data))))
+          (process-rchange-shape [obj]
+            (let [translate-fills   (partial remap-images media-idx :fill-image)
+                  process-text-node #(d/update-when % :fills translate-fills)]
+              (cond-> (-> obj
+                          (update :fills translate-fills)
+                          (update :strokes (partial remap-images media-idx :stroke-image))
+                          (d/update-when :content #(txt/transform-nodes process-text-node %))
+                          ;; Removes the position-data so it's regenerated
+                          (dissoc :position-data)
+                          (remap-image media-idx :fill-image))
+                (image-metadata? obj)
+                (remap-image media-idx :metadata))))
 
           ;; Analyze the rchange and replace staled media and
           ;; references to the new uploaded media-objects.
-          (process-rchange [media-idx change]
+          (process-rchange [change]
             (if (add-obj? change)
-              (update change :obj process-rchange-shape media-idx)
+              (update change :obj process-rchange-shape)
               change))
 
           (calculate-paste-position [state pobjects selected position replace-id]
@@ -941,15 +979,13 @@
               ;; the closed schema rejects, which would cancel the paste.
               pdata        (update pdata :objects d/update-vals
                                    (comp cts/convert-image-shape csvg/normalize-shape))
-              file-id      (:current-file-id state)
-              page-id      (:current-page-id state)
+              file-id      (or (:file-id target) (:current-file-id state))
+              page-id      (or (:page-id target) (:current-page-id state))
               page         (dsh/lookup-page state file-id page-id)
               page-objects (:objects page)]
-          (if (page-ready? page-objects)
-            (let [media-idx    (->> (:images pdata)
-                                    (d/index-by :prev-id))
-
-                  selected     (:selected pdata)
+          (if (and (page-ready? page-objects)
+                   (or (nil? target) (paste-target-current? state target)))
+            (let [selected     (:selected pdata)
 
                   objects      (:objects pdata)
 
@@ -1003,7 +1039,7 @@
                   changes      (-> (pcb/empty-changes it)
                                    (cll/generate-duplicate-changes all-objects page selected delta
                                                                    libraries ldata file-id {:variant-props variant-props})
-                                   (pcb/amend-changes (partial process-rchange media-idx))
+                                   (pcb/amend-changes process-rchange)
                                    (pcb/amend-changes (partial change-add-obj-index objects selected index)))
 
                   ;; Adds a resize-parents operation so the groups are
@@ -1086,6 +1122,10 @@
                       (when add-component-to-variant?
                         (ev/event {::ev/name "add-component-to-variant"})))))
             (rx/empty)))))))
+
+(defn paste-shapes
+  [pdata]
+  (paste-shapes* pdata nil (d/index-by :prev-id :id (:images pdata))))
 
 (defn- as-content
   [text attrs]

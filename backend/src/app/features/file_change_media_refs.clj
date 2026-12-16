@@ -138,7 +138,7 @@
     :mod-typography :del-typography :set-tokens-lib :set-token :set-token-set
     :set-token-theme :set-tokens-status :set-own-tokens-status
     :rename-token-set-group :move-token-set :move-token-set-group
-    :set-base-font-size :set-tokens-source})
+    :set-base-font-size :set-tokens-source :validate-shapes})
 
 (defn- add-change-refs
   [ids {:keys [type obj object operations page objects color]}]
@@ -177,6 +177,131 @@
       ids
       (invalid-revision-change type))))
 
+(defn get-redo-media-ids
+  "Read media IDs in redo changes without loading the file."
+  [changes]
+  (reduce add-change-refs #{} changes))
+
+(defn- update-slot
+  [data attr f]
+  (if-some [old (get data attr)]
+    (let [new (f old)]
+      (if (identical? old new)
+        data
+        (assoc data attr new)))
+    data))
+
+(defn- remap-id
+  [id-map id]
+  (if-let [parsed (parse-media-id id)]
+    (let [new (get id-map parsed id)]
+      (if (= id new) id new))
+    id))
+
+(defn- remap-indexed
+  [f items]
+  (reduce-kv (fn [result k old]
+               (let [new (f old)]
+                 (if (identical? old new)
+                   result
+                   (assoc result k new))))
+             items
+             items))
+
+(defn- remap-items
+  [f items]
+  (cond
+    (vector? items) (remap-indexed f items)
+    (or (sequential? items) (set? items))
+    (let [result (mapv f items)]
+      (if (every? true? (map identical? items result))
+        items
+        (with-meta (cond
+                     (list? items) (into (empty items) (rseq result))
+                     (set? items) (into (empty items) result)
+                     :else (seq result))
+          (meta items))))
+
+    :else items))
+
+(defn- remap-id-in
+  [data attr replace-id]
+  (update-slot data attr #(update-slot % :id replace-id)))
+
+(defn- remap-shape-attrs
+  [shape replace-id operation?]
+  ;; Keep these paths in sync with add-shape-refs. Operation values also
+  ;; follow the collection checks in add-operation-shape-refs.
+  (letfn [(map-items [f items]
+            (if (and operation? (not (get-operation-items items)))
+              items
+              (remap-items f items)))
+          (remap-fills [attrs]
+            (update-slot attrs :fills (partial map-items #(remap-id-in % :fill-image replace-id))))
+          (remap-content [node]
+            (if (map? node)
+              (-> node
+                  (remap-fills)
+                  (update-slot :children #(map-items remap-content %)))
+              node))]
+    (-> shape
+        (remap-id-in :metadata replace-id)
+        (remap-id-in :fill-image replace-id)
+        (remap-fills)
+        (update-slot :strokes (partial map-items #(remap-id-in % :stroke-image replace-id)))
+        (update-slot :content remap-content)
+        (update-slot :position-data #(map-items remap-fills %)))))
+
+(defn remap-shape-media-ids
+  "Replace only redo-recognized media IDs in a shape using the old UUID to local
+  UUID map. Leave the shape unchanged when no slot has a replacement."
+  [shape id-map]
+  (if (seq id-map)
+    (remap-shape-attrs shape (partial remap-id id-map) false)
+    shape))
+
+(defn- remap-operation
+  [replace-id {:keys [type attr] :as operation}]
+  (case type
+    :set (update-slot operation :val #(get (remap-shape-attrs {attr %} replace-id true) attr))
+    :assign (update-slot operation :value #(remap-shape-attrs % replace-id true))
+    operation))
+
+(defn- remap-change
+  [replace-id {:keys [type] :as change}]
+  (letfn [(remap-shape [shape]
+            (remap-shape-attrs shape replace-id false))
+          (remap-objects [objects]
+            (if (map? objects)
+              (remap-indexed remap-shape objects)
+              objects))
+          (remap-operations [operations]
+            (if (vector? operations)
+              (remap-items (partial remap-operation replace-id) operations)
+              operations))]
+    (case type
+      :add-obj (update-slot change :obj remap-shape)
+      :mod-obj (update-slot change :operations remap-operations)
+      :add-page (update-slot change :page #(update-slot % :objects remap-objects))
+      :mod-component (update-slot change :objects remap-objects)
+      (:add-media :mod-media) (remap-id-in change :object replace-id)
+      :del-media (update-slot change :id replace-id)
+      (:add-color :mod-color) (update-slot change :color #(remap-id-in % :image replace-id))
+      change)))
+
+(defn remap-redo-media-ids
+  "Replace media IDs in the slots read by get-redo-media-ids, using a map from
+  old UUIDs to local UUIDs. Also replace :del-media selectors using that map;
+  they remove an entry rather than introduce a reference. Keep unaffected
+  changes as-is."
+  [changes id-map]
+  (if (seq id-map)
+    (let [remap (partial remap-change (partial remap-id id-map))]
+      (if (vector? changes)
+        (remap-indexed remap changes)
+        (mapv remap changes)))
+    changes))
+
 (defn get-revision-media-ids
   [payload]
   (let [commits (:commits payload)]
@@ -185,4 +310,4 @@
       (ex/raise :type :internal
                 :code :invalid-revision-payload
                 :hint "expected canonical revision commits with redo changes"))
-    (transduce (mapcat :redo-changes) (completing add-change-refs) #{} commits)))
+    (get-redo-media-ids (eduction (mapcat :redo-changes) commits))))

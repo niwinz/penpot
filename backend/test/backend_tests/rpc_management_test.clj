@@ -18,8 +18,15 @@
    [app.features.file-migrations :as fmigr]
    [app.features.file-snapshots :as fsnap]
    [app.http :as http]
-   [app.rpc :as-alias rpc]
+   [app.http.errors :as errors]
+   [app.http.middleware :as mw]
+   [app.http.session :as-alias session]
+   [app.loggers.audit :as audit]
+   [app.nitrate :as nitrate]
+   [app.rpc :as rpc]
+   [app.rpc.commands.files :as files]
    [app.rpc.commands.management :as management]
+   [app.setup.templates :as templates]
    [app.storage :as sto]
    [backend-tests.helpers :as th]
    [backend-tests.storage-test :refer [configure-storage-backend]]
@@ -28,7 +35,13 @@
    [cuerdas.core :as str]
    [datoteka.fs :as fs]
    [datoteka.io :as io]
-   [mockery.core :refer [with-mocks]]))
+   [mockery.core :refer [with-mocks]]
+   [yetti.response :as-alias yres])
+  (:import
+   java.net.SocketTimeoutException
+   java.sql.Connection
+   java.sql.SQLException
+   java.sql.SQLTransientException))
 
 (t/use-fixtures :once th/state-init)
 (t/use-fixtures :each th/database-reset)
@@ -92,16 +105,17 @@
         project (:default-project-id profile)
         file    (th/create-file* 1 {:profile-id (:id profile) :project-id project})
         get-file bfc/get-file
-        out     (with-redefs [bfc/get-file (fn [& args]
-                                             (let [file (apply get-file args)]
-                                               (try
-                                                 (db/tx-run! th/*system*
-                                                             (fn [cfg]
-                                                               (db/exec-one! cfg ["SET LOCAL lock_timeout = '250ms'"])
-                                                               (db/update! cfg :project {:deleted-at (ct/now)} {:id project})))
-                                                 (catch java.sql.SQLException cause
-                                                   (when-not (= "55P03" (.getSQLState cause))
-                                                     (throw cause))))
+        out     (with-redefs [bfc/get-file (fn [cfg id & opts]
+                                             (let [file (apply get-file cfg id opts)]
+                                               (when-not (.getAutoCommit ^Connection (::db/conn cfg))
+                                                 (try
+                                                   (db/tx-run! th/*system*
+                                                               (fn [cfg]
+                                                                 (db/exec-one! cfg ["SET LOCAL lock_timeout = '250ms'"])
+                                                                 (db/update! cfg :project {:deleted-at (ct/now)} {:id project})))
+                                                   (catch SQLException cause
+                                                     (when-not (= "55P03" (.getSQLState cause))
+                                                       (throw cause)))))
                                                file))]
                   (th/command! {::th/type :duplicate-file
                                 ::rpc/profile-id (:id profile)
@@ -372,6 +386,500 @@
         ;; Check the total number of files
         (let [rows (th/db-query :file {:project-id (:id project)})]
           (t/is (= 3 (count rows))))))))
+
+(t/deftest duplicate-file-owns-media-used-only-by-a-library-color
+  (let [profile (th/create-profile* 1)
+        file    (th/create-file* 1 {:profile-id (:id profile)
+                                    :project-id (:default-project-id profile)})
+        storage (configure-storage-backend (::sto/storage th/*system*))
+        object  (sto/put-object! storage {::sto/content (sto/content "color image")
+                                          :content-type "image/png"
+                                          :bucket "file-media-object"})
+        image   (th/create-file-media-object* {:file-id (:id file) :media-id (:id object)})
+        color   {:id (uuid/next)
+                 :name "Image color"
+                 :image (select-keys image [:id :width :height :mtype])}]
+    (update-file! :file-id (:id file)
+                  :profile-id (:id profile)
+                  :changes [{:type :add-color :color color}])
+    (let [{:keys [error result]} (th/command! {::th/type :duplicate-file
+                                               ::rpc/profile-id (:id profile)
+                                               :file-id (:id file)
+                                               :name "Copy"})
+          copy    (bfc/get-file th/*system* (:id result) :read-only? true)
+          copy-id (get-in copy [:data :colors (:id color) :image :id])
+          media   (th/db-get :file-media-object {:id copy-id})]
+      (t/is (nil? error))
+      (t/is (uuid? copy-id))
+      (t/is (not= (:id image) copy-id))
+      (t/is (= (:id result) (:file-id media)))
+      (t/is (= (:id object) (:media-id media))))))
+
+(defn- put-image
+  [content]
+  (sto/put-object! (sto/resolve th/*system*)
+                   {::sto/content (sto/content content)
+                    :content-type "image/png"
+                    :bucket "file-media-object"}))
+
+(defn- set-image-content
+  [file-id media slots]
+  (db/tx-run! th/*system*
+              (fn [cfg]
+                (let [file     (bfc/get-file cfg file-id :migrate? false :realize? true)
+                      page-id  (first (get-in file [:data :pages]))
+                      shape    (:obj (th/add-rect-change page-id (:id media)))
+                      image    (select-keys media [:id :width :height :mtype])
+                      fill     {:fill-image image}
+                      file     (cond-> file
+                                 (contains? slots :color)
+                                 (assoc-in [:data :colors (:id media)]
+                                           {:id (:id media) :name "Image color" :image image})
+                                 (contains? slots :catalog)
+                                 (assoc-in [:data :media (:id media)] media)
+                                 (contains? slots :shape)
+                                 (assoc-in [:data :pages-index page-id :objects (:id shape)]
+                                           (assoc shape :svg-viewbox {:x 0 :y 0 :width 100 :height 100}
+                                                  :metadata image :fill-image image
+                                                  :fills [fill]
+                                                  :strokes [{:stroke-image image}]))
+                                 (contains? slots :plain-metadata)
+                                 (assoc-in [:data :pages-index page-id :objects (:id shape)]
+                                           (assoc shape :metadata image))
+                                 (contains? slots :component-text)
+                                 (assoc-in [:data :components (:id media)]
+                                           {:id (:id media)
+                                            :name "Deleted component"
+                                            :deleted true
+                                            :objects {(:id shape)
+                                                      (assoc shape :type :text
+                                                             :content {:type "root"
+                                                                       :children [{:text "Image paint"
+                                                                                   :fills [fill]}]}
+                                                             :position-data [{:fills [fill]}])}}))]
+                  (bfc/update-file! cfg file)))))
+
+(defn- get-persisted-data
+  [file-id]
+  (:data (bfc/get-file th/*system* file-id :read-only? true :migrate? false :realize? true)))
+
+(defn- create-duplicate-media-fixture
+  [access slots]
+  (let [profile   (th/create-profile* 1)
+        owner     (if (= access :private) (th/create-profile* 2) profile)
+        source    (th/create-file* 1 {:profile-id (:id profile)
+                                      :project-id (:default-project-id profile)
+                                      :name "Consumer"})
+        library   (th/create-file* 2 {:profile-id (:id owner)
+                                      :project-id (:default-project-id owner)
+                                      :is-shared true
+                                      :name "Library"})
+        object    (put-image "duplicate original")
+        thumbnail (put-image "duplicate thumbnail")
+        media     (th/create-file-media-object* {:file-id (:id library)
+                                                 :media-id (:id object)})
+        media     (assoc media :thumbnail-id (:id thumbnail))]
+    (th/db-update! :file-media-object {:thumbnail-id (:id thumbnail)} {:id (:id media)})
+    (set-image-content (:id source) media slots)
+    {:profile profile :owner owner :source source :library library
+     :object object :thumbnail thumbnail :media media}))
+
+(defn- duplicate-file-params
+  [{:keys [profile source]}]
+  {::th/type :duplicate-file
+   ::rpc/profile-id (:id profile)
+   :file-id (:id source)
+   :name "Copy"})
+
+(defn- duplicate-project-params
+  [{:keys [profile source]}]
+  {::th/type :duplicate-project
+   ::rpc/profile-id (:id profile)
+   :project-id (:project-id source)
+   :name "Copy"})
+
+(defn- post-duplicate
+  [params]
+  (let [{:keys [::th/type ::rpc/profile-id]} params
+        handler (mw/wrap-errors (rpc/make-rpc-handler (::rpc/methods th/*system*)) errors/handle)
+        request (-> (th/make-dummy-request {:method :post})
+                    (assoc :path-params {:method-name (name type)}
+                           :params (dissoc params ::th/type ::rpc/profile-id)
+                           ::session/profile-id profile-id))]
+    (handler request)))
+
+(def ^:private duplicate-media-error
+  {:type :validation :code :duplicate-media-unavailable :hint "a duplicate image is unavailable"})
+
+(defn- check-rejected-duplicate
+  [fixture]
+  (let [out (post-duplicate (duplicate-file-params fixture))]
+    (t/is (= 400 (::yres/status out)))
+    (t/is (= duplicate-media-error (::yres/body out)))
+    (t/is (empty? (th/db-query :file {:project-id (get-in fixture [:source :project-id])
+                                      :name "Copy"})))))
+
+(defn- get-copied-media
+  [file-id media]
+  (let [[row :as rows] (th/db-query :file-media-object {:file-id file-id})]
+    (t/is (= 1 (count rows)))
+    (t/is (and (uuid? (:id row)) (not= (:id media) (:id row))))
+    (t/is (= (:media-id media) (:media-id row)))
+    row))
+
+(t/deftest duplicate-file-copies-readable-media-used-only-by-a-foreign-color
+  (let [{:keys [source media] :as fixture} (create-duplicate-media-fixture :readable #{:color})
+        before (get-persisted-data (:id source))
+        out    (th/command! (duplicate-file-params fixture))
+        copy   (get-in out [:result :id])]
+    (t/is (th/success? out))
+    (when copy
+      (let [row (get-copied-media copy media)
+            base (assert-initial-base copy)
+            snapshot (fsnap/get-snapshot th/*system* copy (:id base))]
+        (t/is (= (:id row) (get-in (get-persisted-data copy) [:colors (:id media) :image :id])))
+        (t/is (= (:id row) (get-in snapshot [:data :colors (:id media) :image :id])))))
+    (t/is (= before (get-persisted-data (:id source))))))
+
+(t/deftest duplicate-file-copies-readable-catalog-only-media
+  (let [{:keys [media] :as fixture} (create-duplicate-media-fixture :readable #{:catalog})
+        out  (th/command! (duplicate-file-params fixture))
+        copy (get-in out [:result :id])]
+    (t/is (th/success? out))
+    (when copy
+      (let [row     (get-copied-media copy media)
+            catalog (:media (get-persisted-data copy))]
+        (t/is (= #{(:id row)} (set (keys catalog))))
+        (t/is (= (select-keys row [:id :file-id :media-id :thumbnail-id])
+                 (select-keys (get catalog (:id row)) [:id :file-id :media-id :thumbnail-id])))))))
+
+(t/deftest duplicate-file-copies-readable-shape-only-media
+  (let [{:keys [media] :as fixture} (create-duplicate-media-fixture :readable #{:shape})
+        out  (th/command! (duplicate-file-params fixture))
+        copy (get-in out [:result :id])]
+    (t/is (th/success? out))
+    (when copy
+      (let [row   (get-copied-media copy media)
+            data  (get-persisted-data copy)
+            shape (get-in data [:pages-index (first (:pages data)) :objects (:id media)])]
+        (t/is (= (:id media) (:id shape)))
+        (t/is (= (repeat 4 (:id row))
+                 [(get-in shape [:metadata :id])
+                  (get-in shape [:fill-image :id])
+                  (get-in shape [:fills 0 :fill-image :id])
+                  (get-in shape [:strokes 0 :stroke-image :id])]))))))
+
+(t/deftest duplicate-file-copies-text-images-inside-deleted-components
+  (let [{:keys [media] :as fixture} (create-duplicate-media-fixture :readable #{:component-text})
+        out  (th/command! (duplicate-file-params fixture))
+        copy (get-in out [:result :id])]
+    (t/is (th/success? out))
+    (when copy
+      (let [row       (get-copied-media copy media)
+            component (get-in (get-persisted-data copy) [:components (:id media)])
+            shape     (get-in component [:objects (:id media)])]
+        (t/is (= (:id media) (:id component) (:id shape)))
+        (t/is (= (:id row)
+                 (get-in shape [:content :children 0 :fills 0 :fill-image :id])
+                 (get-in shape [:position-data 0 :fills 0 :fill-image :id])))))))
+
+(t/deftest duplicate-file-does-not-treat-plain-rectangle-metadata-as-image-media
+  (let [{:keys [media] :as fixture} (create-duplicate-media-fixture :private #{:plain-metadata})
+        out  (th/command! (duplicate-file-params fixture))
+        copy (get-in out [:result :id])]
+    (t/is (th/success? out))
+    (when copy
+      (let [data (get-persisted-data copy)]
+        (t/is (empty? (th/db-query :file-media-object {:file-id copy})))
+        (t/is (= (:id media)
+                 (get-in data [:pages-index (first (:pages data)) :objects (:id media) :metadata :id])))))))
+
+(t/deftest duplicate-file-rejects-a-missing-media-row
+  (let [{:keys [media] :as fixture} (create-duplicate-media-fixture :readable #{:color})]
+    (th/db-force-delete :file-media-object {:id (:id media)})
+    (check-rejected-duplicate fixture)))
+
+(t/deftest duplicate-file-rejects-a-marked-media-row
+  (let [{:keys [media] :as fixture} (create-duplicate-media-fixture :readable #{:catalog})]
+    (th/db-update! :file-media-object {:deleted-at (ct/in-future {:days 1})} {:id (:id media)})
+    (check-rejected-duplicate fixture)))
+
+(t/deftest duplicate-file-rejects-missing-original-bytes
+  (let [{:keys [object] :as fixture} (create-duplicate-media-fixture :readable #{:shape})]
+    (fs/delete (sto/get-object-path (sto/resolve th/*system*) object))
+    (check-rejected-duplicate fixture)))
+
+(t/deftest duplicate-file-omits-an-unavailable-thumbnail-from-the-row-and-catalog
+  (let [{:keys [media thumbnail] :as fixture} (create-duplicate-media-fixture :readable #{:catalog})]
+    (fs/delete (sto/get-object-path (sto/resolve th/*system*) thumbnail))
+    (let [out  (th/command! (duplicate-file-params fixture))
+          copy (get-in out [:result :id])]
+      (t/is (th/success? out))
+      (when copy
+        (let [row   (get-copied-media copy media)
+              entry (get-in (get-persisted-data copy) [:media (:id row)])]
+          (t/is (nil? (:thumbnail-id row)))
+          (t/is (= copy (:file-id entry)))
+          (t/is (not (contains? entry :thumbnail-id)))
+          (t/is (= (:id thumbnail) (:thumbnail-id (th/db-get :file-media-object {:id (:id media)})))))))))
+
+(t/deftest duplicate-file-rejects-a-private-media-owner-without-probing-storage
+  (let [fixture (create-duplicate-media-fixture :private #{:shape})
+        probes  (atom 0)]
+    (with-redefs [sto/get-object-path (fn [& _] (swap! probes inc))]
+      (check-rejected-duplicate fixture))
+    (t/is (zero? @probes))))
+
+(t/deftest duplicate-file-checks-each-owner-before-probing-shared-bytes
+  (let [{:keys [source media] :as fixture} (create-duplicate-media-fixture :readable #{:color})
+        owner   (th/create-profile* 2)
+        library (th/create-file* 3 {:profile-id (:id owner)
+                                    :project-id (:default-project-id owner)})
+        private (th/create-file-media-object* {:file-id (:id library)
+                                               :media-id (:media-id media)})
+        probes  (atom 0)]
+    (set-image-content (:id source) private #{:catalog})
+    (with-redefs [sto/get-object-path (fn [& _] (swap! probes inc))]
+      (check-rejected-duplicate fixture))
+    (t/is (zero? @probes))))
+
+(t/deftest duplicate-project-preserves-a-storage-timeout-without-publishing
+  (let [fixture (create-duplicate-media-fixture :readable #{:catalog})
+        out     (with-redefs [sto/get-object-path (fn [& _] (throw (SocketTimeoutException. "test")))]
+                  (post-duplicate (duplicate-project-params fixture)))]
+    (t/is (= 503 (::yres/status out)))
+    (t/is (= :io-exception (:code (::yres/body out))))
+    (t/is (empty? (th/db-query :project {:team-id (get-in fixture [:profile :default-team-id])
+                                         :name "Copy"})))))
+
+(t/deftest duplicate-file-does-not-use-the-organization-owner-read-fallback
+  (let [{:keys [profile source owner library media] :as fixture}
+        (create-duplicate-media-fixture :private #{:color})
+        profile-id (:id profile)
+        probes     (atom 0)]
+    (with-redefs [nitrate/organization-owner-of-team?
+                  (fn [cfg id team-id]
+                    (and (map? cfg) (= id profile-id) (= team-id (:default-team-id owner))))
+                  sto/get-object-path (fn [& _] (swap! probes inc))]
+      (t/is (files/has-read-permissions? th/*system* profile-id (:id library)))
+      (let [cloned (th/command! {::th/type :clone-file-media-object
+                                 ::rpc/profile-id profile-id
+                                 :id (:id media) :file-id (:id source) :is-local true})]
+        (t/is (th/ex-of-code? (:error cloned) :object-not-found)))
+      (check-rejected-duplicate fixture))
+    (t/is (zero? @probes))))
+
+(defn- check-project-shared-media-copies
+  [owner-first?]
+  (let [{:keys [source library media] :as fixture}
+        (create-duplicate-media-fixture :readable #{:color :shape :catalog})
+        _       (set-image-content (:id library) media #{:catalog})
+        _       (th/link-file-to-library* {:file-id (:id source) :library-id (:id library)})
+        before  (get-persisted-data (:id source))
+        probes  (atom [])
+        get-path sto/get-object-path
+        order   (if owner-first? [(:id library) (:id source)] [(:id source) (:id library)])
+        out     (with-redefs [bfc/get-project-files (fn [_ _] order)
+                              sto/get-object-path (fn [storage row]
+                                                    (swap! probes conj (:id row))
+                                                    (get-path storage row))]
+                  (th/command! (duplicate-project-params fixture)))
+        by-name (into {} (map (juxt :name :id))
+                      (th/db-query :file {:project-id (get-in out [:result :id])}))]
+    (t/is (th/success? out))
+    (t/is (= #{"Consumer" "Library"} (set (keys by-name))))
+    (t/is (= {(:media-id media) 1 (:thumbnail-id media) 1} (frequencies @probes)))
+    (when (= 2 (count by-name))
+      (let [consumer (get by-name "Consumer")
+            library  (get by-name "Library")
+            row      (get-copied-media consumer media)
+            lib-row  (get-copied-media library media)
+            data     (get-persisted-data consumer)
+            shape    (get-in data [:pages-index (first (:pages data)) :objects (:id media)])]
+        (t/is (not= (:id row) (:id lib-row)))
+        (t/is (= consumer (get-in data [:media (:id row) :file-id])))
+        (t/is (= #{(:id row)} (set (keys (:media data)))))
+        (t/is (= (repeat 4 (:id row))
+                 [(get-in data [:media (:id row) :id])
+                  (get-in data [:colors (:id media) :image :id])
+                  (get-in shape [:fills 0 :fill-image :id])
+                  (get-in shape [:metadata :id])]))
+        (t/is (some? (th/db-get :file-library-rel {:file-id consumer :library-file-id library})))))
+    (t/is (= before (get-persisted-data (:id source))))
+    (t/is (= (:id library) (:file-id (th/db-get :file-media-object {:id (:id media)}))))))
+
+(t/deftest duplicate-project-isolates-media-ids-when-the-consumer-is-copied-first
+  (check-project-shared-media-copies false))
+
+(t/deftest duplicate-project-isolates-media-ids-when-the-owner-is-copied-first
+  (check-project-shared-media-copies true))
+
+(t/deftest internal-team-duplication-does-not-authorize-foreign-media-without-a-profile
+  (let [{:keys [profile]} (create-duplicate-media-fixture :readable #{:color})
+        before (th/db-exec! ["SELECT id FROM team ORDER BY id"])
+        error  (try
+                 (db/tx-run! th/*system*
+                             (fn [cfg]
+                               (management/duplicate-team (assoc cfg ::bfc/timestamp (ct/now))
+                                                          :team-id (:default-team-id profile)
+                                                          :name "Copy")))
+                 (catch clojure.lang.ExceptionInfo cause cause))]
+    (t/is (th/ex-of-code? error :duplicate-media-unavailable))
+    (t/is (= before (th/db-exec! ["SELECT id FROM team ORDER BY id"])))))
+
+(t/deftest duplicate-project-rejects-a-selection-that-changed-after-preflight
+  (let [{:keys [profile source object] :as fixture}
+        (create-duplicate-media-fixture :readable #{:catalog})
+        get-path sto/get-object-path
+        out      (with-redefs [sto/get-object-path
+                               (fn [storage row]
+                                 (when (= (:id row) (:id object))
+                                   (th/create-file* 3 {:profile-id (:id profile)
+                                                       :project-id (:project-id source)}))
+                                 (get-path storage row))]
+                   (post-duplicate (duplicate-project-params fixture)))]
+    (t/is (= 503 (::yres/status out)))
+    (t/is (= :database-unavailable (:code (::yres/body out))))
+    (t/is (empty? (th/db-query :project {:name "Copy"})))))
+
+(t/deftest duplicate-file-rejects-references-that-changed-after-preflight
+  (let [{:keys [source object] :as fixture} (create-duplicate-media-fixture :readable #{:catalog})
+        get-path sto/get-object-path
+        out      (with-redefs [sto/get-object-path
+                               (fn [storage row]
+                                 (when (= (:id row) (:id object))
+                                   (db/tx-run! th/*system*
+                                               (fn [cfg]
+                                                 (let [file (bfc/get-file cfg (:id source) :realize? true)]
+                                                   (bfc/update-file! cfg (update file :data dissoc :media))))))
+                                 (get-path storage row))]
+                   (post-duplicate (duplicate-file-params fixture)))]
+    (t/is (= 503 (::yres/status out)))
+    (t/is (= :database-unavailable (:code (::yres/body out))))
+    (t/is (empty? (th/db-query :file {:name "Copy"})))))
+
+(defn- grant-media-owner-membership
+  [{:keys [profile owner]}]
+  (let [where {:team-id (:default-team-id owner) :profile-id (:id profile)}]
+    (th/db-insert! :team-profile-rel where)
+    where))
+
+(t/deftest duplicate-file-rechecks-foreign-owner-membership-after-probing
+  (let [{:keys [object] :as fixture} (create-duplicate-media-fixture :private #{:catalog})
+        membership (grant-media-owner-membership fixture)
+        get-path   sto/get-object-path]
+    (with-redefs [sto/get-object-path (fn [storage row]
+                                        (when (= (:id row) (:id object))
+                                          (th/db-delete! :team-profile-rel membership))
+                                        (get-path storage row))]
+      (check-rejected-duplicate fixture))))
+
+(t/deftest duplicate-file-retries-if-a-required-media-row-is-locked
+  (let [{:keys [media] :as fixture} (create-duplicate-media-fixture :readable #{:catalog})]
+    (db/tx-run! th/*system*
+                (fn [cfg]
+                  (db/exec-one! cfg ["SELECT id FROM file_media_object WHERE id = ? FOR UPDATE" (:id media)])
+                  (let [out (post-duplicate (duplicate-file-params fixture))]
+                    (t/is (= 503 (::yres/status out)))
+                    (t/is (= :database-unavailable (:code (::yres/body out)))))))
+    (t/is (empty? (th/db-query :file {:name "Copy"})))))
+
+(t/deftest duplicate-project-locks-against-a-deferred-foreign-key-insert
+  (let [{:keys [source] :as fixture} (create-duplicate-media-fixture :readable #{:catalog})
+        project   (:project-id source)
+        new-id    (uuid/next)
+        get-file  bfc/get-file
+        inserted  (promise)
+        error     (promise)
+        insert    (fn [cfg]
+                    (db/exec-one! cfg ["SET CONSTRAINTS ALL DEFERRED"])
+                    (db/exec-one! cfg ["SET LOCAL lock_timeout = '150ms'"])
+                    ;; No explicit project lock; contention must come from the FK at commit.
+                    (db/insert! cfg :file {:id new-id :project-id project :name "Concurrent insert"})
+                    (deliver inserted true))
+        out       (with-redefs [bfc/get-file
+                                (fn [cfg id & opts]
+                                  (when (and (= id (:id source))
+                                             (not (.getAutoCommit ^Connection (::db/conn cfg))))
+                                    (try
+                                      (db/tx-run! th/*system* insert)
+                                      (catch SQLException cause
+                                        (deliver error (.getSQLState cause)))))
+                                  (apply get-file cfg id opts))]
+                    (th/command! (duplicate-project-params fixture)))]
+    (t/is (th/success? out))
+    (t/is (= true (deref inserted 0 nil)))
+    (t/is (= "55P03" (deref error 0 nil)))
+    (t/is (nil? (th/db-get :file {:id new-id})))
+    (db/tx-run! th/*system* insert)
+    (t/is (= project (:project-id (th/db-get :file {:id new-id}))))))
+
+(t/deftest duplicate-project-locks-against-product-moves-and-logical-deletion
+  (let [{:keys [profile source] :as fixture} (create-duplicate-media-fixture :readable #{:catalog})
+        profile-id (:id profile)
+        project    (:project-id source)
+        other      (th/create-project* 3 {:profile-id profile-id :team-id (:default-team-id profile)})
+        outside    (th/create-file* 3 {:profile-id profile-id :project-id (:id other)})
+        get-file   bfc/get-file
+        outcomes   (promise)
+        move       (fn [id project-id]
+                     (th/command! {::th/type :move-files ::rpc/profile-id profile-id
+                                   :ids #{id} :project-id project-id}))
+        out        (with-redefs [bfc/get-file
+                                 (fn [cfg id & opts]
+                                   (when (and (= id (:id source))
+                                              (not (.getAutoCommit ^Connection (::db/conn cfg))))
+                                     (deliver outcomes [(move (:id source) (:id other))
+                                                        (move (:id outside) project)
+                                                        (th/command! {::th/type :delete-file
+                                                                      ::rpc/profile-id profile-id
+                                                                      :id (:id source)})]))
+                                   (apply get-file cfg id opts))]
+                     (th/command! (duplicate-project-params fixture)))]
+    (t/is (th/success? out))
+    (let [[from to delete] (deref outcomes 0 nil)]
+      (t/is (instance? SQLTransientException (:error from)))
+      (t/is (instance? SQLTransientException (:error to)))
+      (t/is (instance? SQLTransientException (:error delete))))
+    (t/is (= project (:project-id (th/db-get :file {:id (:id source)}))))
+    (t/is (= (:id other) (:project-id (th/db-get :file {:id (:id outside)}))))))
+
+(def ^:private submit-audit audit/submit)
+
+(defn- get-duplication-tables
+  []
+  (th/db-exec-one! ["SELECT (SELECT count(*) FROM project) AS projects,
+                           (SELECT count(*) FROM project_profile_rel) AS project_roles,
+                           (SELECT count(*) FROM file) AS files,
+                           (SELECT count(*) FROM file_profile_rel) AS file_roles,
+                           (SELECT count(*) FROM file_data) AS payloads,
+                           (SELECT count(*) FROM file_library_rel) AS library_links,
+                           (SELECT count(*) FROM file_media_object) AS media,
+                           (SELECT count(*) FROM audit_log) AS events"]))
+
+(t/deftest duplicate-project-rolls-back-copies-and-audit-when-a-later-owner-loses-access
+  (let [{:keys [profile source] :as fixture} (create-duplicate-media-fixture :private #{:catalog})
+        member    (grant-media-owner-membership fixture)
+        first     (th/create-file* 3 {:profile-id (:id profile) :project-id (:project-id source)})
+        object    (put-image "first copy original")
+        media     (th/create-file-media-object* {:file-id (:id first) :media-id (:id object)})
+        _         (set-image-content (:id first) media #{:catalog})
+        before    (get-duplication-tables)
+        attempted (atom nil)
+        out       (th/with-audit-config (conj cf/flags :nexus)
+                    [bfc/get-project-files (fn [_ _] [(:id first) (:id source)])
+                     audit/submit (fn [cfg event]
+                                    (submit-audit cfg event)
+                                    (when (= "create-file" (:name event))
+                                      (reset! attempted (get-in event [:props :id]))
+                                      (t/is (= 1 (count (db/query cfg :audit-log {:name "create-file"}))))
+                                      (t/is (= 1 (count (db/query cfg :file-media-object {:file-id @attempted}))))
+                                      (th/db-delete! :team-profile-rel member)))]
+                    (post-duplicate (duplicate-project-params fixture)))]
+    (t/is (uuid? @attempted))
+    (t/is (= 400 (::yres/status out)))
+    (t/is (= duplicate-media-error (::yres/body out)))
+    (t/is (= before (get-duplication-tables)))))
 
 (t/deftest duplicate-file-does-not-touch-the-source-storage-object
   (let [profile (th/create-profile* 1 {:is-active true})
@@ -999,26 +1507,49 @@
         (t/is (= (:file-id item1) (:id file1)))
         (t/is (= (:library-file-id item1) (:id file2)))))))
 
-(t/deftest clone-template
+(defn- open-v3-template
+  [_ _]
+  (io/input-stream (io/resource "backend_tests/test_files/svg-attrs-camel-case.penpot")))
+
+(t/deftest clone-template-in-the-current-format
+  (let [profile (th/create-profile* 1 {:is-active true})
+        project (:default-project-id profile)]
+    (with-redefs [templates/get-template-stream open-v3-template]
+      (let [out    (th/command! {::th/type :clone-template
+                                 ::rpc/profile-id (:id profile)
+                                 :project-id project
+                                 :template-id "test"})
+            events (th/consume-sse (:result out))]
+        (t/is (th/success? out))
+        (t/is (= :end (first (last events))))
+        (t/is (= 1 (count (th/db-query :file {:project-id project}))))))))
+
+(t/deftest clone-template-rejects-v1-by-default
+  (let [profile (th/create-profile* 1 {:is-active true})
+        project (:default-project-id profile)]
+    (binding [cf/flags (disj cf/flags :binfile-v1-import)]
+      (let [out    (th/command! {::th/type :clone-template
+                                 ::rpc/profile-id (:id profile)
+                                 :project-id project
+                                 :template-id "test"})
+            events (th/consume-sse (:result out))]
+        (t/is (= :error (first (last events))))
+        (t/is (empty? (th/db-query :file {:project-id project})))))))
+
+(t/deftest clone-template-imports-a-self-contained-v1-with-opt-in
   (let [prof    (th/create-profile* 1 {:is-active true})
         data    {::th/type :clone-template
                  ::rpc/profile-id (:id prof)
                  :project-id (:default-project-id prof)
-                 :template-id "test"}
-
-        out     (th/command! data)]
-    ;; (th/print-result! out)
-
-    (t/is (nil? (:error out)))
-    (let [result (:result out)]
-      (t/is (fn? result))
-
-      (let [events (th/consume-sse result)]
-        (t/is (= 5 (count events)))
+                 :template-id "test"}]
+    (binding [cf/flags (conj cf/flags :binfile-v1-import)]
+      (let [out    (th/command! data)
+            events (th/consume-sse (:result out))
+            files  (th/db-query :file {:project-id (:default-project-id prof)})]
+        (t/is (th/success? out))
         (t/is (= :end (first (last events))))
-        (let [files (th/db-query :file {:project-id (:default-project-id prof)})]
-          (t/is (seq files))
-          (run! #(assert-initial-base (:id %)) files))))))
+        (t/is (seq files))
+        (run! #(assert-initial-base (:id %)) files)))))
 
 (t/deftest get-list-of-buitin-templates
   (let [prof (th/create-profile* 1 {:is-active true})
@@ -1036,22 +1567,23 @@
   ;; The per-file `create-file` events are built by hand, so they do not pass
   ;; through the generic resolver: the command must copy the team id itself.
   (with-mocks [audit-mock {:target 'app.loggers.audit/submit :return nil}]
-    (th/with-audit-config (conj cf/flags :nexus)
-      (let [prof    (th/create-profile* 1 {:is-active true})
-            team    (th/create-team* 1 {:profile-id (:id prof)})
-            project (th/create-project* 1 {:profile-id (:id prof)
-                                           :team-id (:id team)})
-            out     (th/command! {::th/type :clone-template
-                                  ::rpc/profile-id (:id prof)
-                                  :project-id (:id project)
-                                  :template-id "test"})]
-        (t/is (th/success? out))
-        (th/consume-sse (:result out))
-        (let [events (->> (:call-args-list @audit-mock)
-                          (map second)
-                          (filter #(= "create-file" (:name %))))]
-          (t/is (seq events))
-          (t/is (every? #(= (:id team) (get-in % [:props :team-id])) events)))))))
+    (with-redefs [templates/get-template-stream open-v3-template]
+      (th/with-audit-config (conj cf/flags :nexus)
+        (let [prof    (th/create-profile* 1 {:is-active true})
+              team    (th/create-team* 1 {:profile-id (:id prof)})
+              project (th/create-project* 1 {:profile-id (:id prof)
+                                             :team-id (:id team)})
+              out     (th/command! {::th/type :clone-template
+                                    ::rpc/profile-id (:id prof)
+                                    :project-id (:id project)
+                                    :template-id "test"})]
+          (t/is (th/success? out))
+          (th/consume-sse (:result out))
+          (let [events (->> (:call-args-list @audit-mock)
+                            (map second)
+                            (filter #(= "create-file" (:name %))))]
+            (t/is (seq events))
+            (t/is (every? #(= (:id team) (get-in % [:props :team-id])) events))))))))
 
 (t/deftest duplicate-project-audit-events-carry-entity-ids
   ;; The duplicated project and files are created by internal calls, so the

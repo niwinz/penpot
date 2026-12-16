@@ -7,10 +7,13 @@
 (ns backend-tests.rpc-media-test
   (:require
    [app.common.time :as ct]
+   [app.common.transit :as transit]
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
+   [app.http :as app-http]
    [app.http.client :as http]
+   [app.http.session :as session]
    [app.media :as media]
    [app.media.svg :as svg]
    [app.rpc :as-alias rpc]
@@ -23,9 +26,18 @@
    [cuerdas.core :as str]
    [datoteka.fs :as fs]
    [datoteka.io :as io]
-   [mockery.core :refer [with-mocks]])
+   [mockery.core :refer [with-mocks]]
+   [yetti.adapter :as yt])
   (:import
-   java.io.RandomAccessFile))
+   io.undertow.Undertow
+   io.undertow.Undertow$ListenerInfo
+   java.io.RandomAccessFile
+   java.net.http.HttpClient
+   java.net.http.HttpRequest
+   java.net.http.HttpResponse$BodyHandlers
+   java.net.InetSocketAddress
+   java.net.URI
+   java.time.Duration))
 
 (t/use-fixtures :once th/state-init)
 (t/use-fixtures :each th/database-reset)
@@ -122,6 +134,79 @@
              :path (th/tempfile "backend_tests/test_files/sample2.jpg")
              :mtype "image/jpeg"
              :size 7923}})
+
+(defn- with-media-router
+  [f]
+  (let [handler (#'app-http/router-handler (::app-http/router th/*system*))
+        ^Undertow server (yt/start! (yt/server handler {:http/host "127.0.0.1" :http/port 0 :xnio/io-threads 1}))]
+    (try
+      (let [^Undertow$ListenerInfo listener (first (.getListenerInfo server))
+            ^InetSocketAddress addr (.getAddress listener)]
+        (with-open [client (HttpClient/newHttpClient)]
+          (f client (str "http://127.0.0.1:" (.getPort addr)))))
+      (finally
+        (yt/stop! server)))))
+
+(defn- request-owned-media
+  [^HttpClient client origin profile file-id ids method]
+  (let [cfg     th/*system*
+        token   (->> (session/create-session (::session/manager cfg) {:profile-id (:id profile)})
+                     (#'session/assign-token cfg)
+                     :token)
+        uri     (URI/create (str origin "/api/main/methods/" (name method)
+                                 "?file-id=" file-id "&ids=" (str/join "%2C" ids)))
+        request (-> (HttpRequest/newBuilder uri)
+                    (.timeout (Duration/ofSeconds 10))
+                    (.header "Accept" "application/transit+json")
+                    (.header "Cookie" (str "auth-token=" token))
+                    (.build))
+        result  (.send client request (HttpResponse$BodyHandlers/ofString))]
+    {:status (.statusCode result)
+     :cache  (-> result .headers (.firstValue "cache-control") (.orElse nil))
+     :body   (transit/decode-str (.body result))}))
+
+(t/deftest owned-media-lookup-only-confirms-live-rows-of-the-destination
+  (let [profile (th/create-profile* 1)
+        file    (th/create-file* 1 {:profile-id (:id profile)
+                                    :project-id (:default-project-id profile)})
+        library (th/create-file* 2 {:profile-id (:id profile)
+                                    :project-id (:default-project-id profile)})
+        own     (:result (th/multipart-command! (assoc (media-upload-params profile file)
+                                                       ::th/type :upload-file-media-object)))
+        params  {:file-id (:id file) :media-id (:media-id own)}
+        other   (th/create-file-media-object* params)
+        marked  (th/create-file-media-object* params)
+        foreign (th/create-file-media-object* (assoc params :file-id (:id library)))
+        missing (uuid/next)]
+    (th/db-update! :file-media-object {:deleted-at (ct/now)} {:id (:id marked)})
+    (with-media-router
+      (fn [client origin]
+        (let [lookup (fn [ids]
+                       (request-owned-media client origin profile (:id file) ids :get-owned-file-media-ids))
+              one    (lookup [(:id own)])
+              many   (lookup [(:id own) (:id other) (:id marked) (:id foreign) missing])]
+          (t/is (= {:status 200 :cache "no-store" :body [(:id own)]} one))
+          (t/is (= 200 (:status many)))
+          (t/is (= "no-store" (:cache many)))
+          (t/is (vector? (:body many)))
+          (t/is (= #{(:id own) (:id other)} (set (:body many))))
+          (t/is (= 400 (:status (lookup ["invalid"]))))
+          (t/is (= 400 (:status (lookup (repeatedly 101 uuid/next))))))))))
+
+(t/deftest owned-media-lookup-denial-is-not-the-error-of-an-unknown-method
+  (let [owner  (th/create-profile* 1)
+        other  (th/create-profile* 2)
+        file   (th/create-file* 1 {:profile-id (:id owner)
+                                   :project-id (:default-project-id owner)})
+        ids    [(uuid/next)]]
+    (with-media-router
+      (fn [client origin]
+        (let [denied  (request-owned-media client origin other (:id file) ids :get-owned-file-media-ids)
+              unknown (request-owned-media client origin owner (:id file) ids :get-unknown-media-method)]
+          (t/is (= 404 (:status denied) (:status unknown)))
+          (t/is (= :not-found (get-in denied [:body :type]) (get-in unknown [:body :type])))
+          (t/is (= :object-not-found (get-in denied [:body :code])))
+          (t/is (not (contains? (:body unknown) :code))))))))
 
 (t/deftest a-successful-upload-registers-a-media-check-without-a-save
   (let [profile     (th/create-profile* 1)

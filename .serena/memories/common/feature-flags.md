@@ -18,6 +18,7 @@
 
 ## Rollout and operations
 
+- `binfile-v1-import` is a backend instance config flag, off by default. Set `enable-binfile-v1-import` in `PENPOT_FLAGS` for strict import of self-contained v1 packages; it does not change v3 imports or exports, the internal v1 writer, or destination permissions. Workers already running older releases do not enforce the flag. See `mem:backend/binfile`.
 - `file-data-refs-scheduler` is a backend config flag enabled by default. Disabling it pauses automatic index admission, including a queued scheduler job. It does not stop publication by writers, `index-file-data-refs`, or fragment cleanup; it is independent of `feature-fdata-pointer-map`.
 - `file-media-gc` admits media checks and enables their signals; `file-media-gc-mark` allows a certified check to write `file_media_object.deleted_at`. Both are enabled by default. Use `disable-file-media-gc-mark` to keep checks in diagnostic mode or `disable-file-media-gc` to stop checks and signals. Neither stops `purge-file-media-objects` or cancels existing deletion dates.
 

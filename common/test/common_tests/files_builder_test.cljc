@@ -100,11 +100,49 @@
                                         (fb/map->BlobWrapper {:mtype "image/png"
                                                               :size 42
                                                               :blob nil})))
-        media    (get-in state [::fb/file-media image-id])]
+        media    (fb/get-file-media state file-id image-id)]
     (t/is (= image-id (::fb/last-id state)))
+    (t/is (= file-id (:file-id media)))
     (t/is (= "Image" (:name media)))
     (t/is (= 128 (:width media)))
     (t/is (= 64 (:height media)))))
+
+(t/deftest get-file-media-falls-back-to-a-unique-registration
+  (let [file-id  (uuid/next)
+        image-id (uuid/next)
+        state    (-> (fb/create-state)
+                     (fb/add-file {:id file-id :name "Source"})
+                     (fb/add-file-media {:id image-id :name "Image" :width 128 :height 64}
+                                        (fb/map->BlobWrapper {:mtype "image/png" :size 42}))
+                     (fb/close-file)
+                     (fb/add-file {:name "Consumer"}))]
+    (t/is (= file-id (:file-id (fb/get-file-media state (::fb/current-file-id state) image-id))))
+    (t/is (nil? (fb/get-file-media state (::fb/current-file-id state) (uuid/next))))))
+
+(t/deftest add-file-media-preserves-the-same-id-in-different-files
+  (let [file-a   (uuid/next)
+        file-b   (uuid/next)
+        image-id (uuid/next)
+        params   {:id image-id :name "Image" :width 128 :height 64}
+        blob-a   (fb/map->BlobWrapper {:mtype "image/png" :size 42 :blob :first})
+        blob-b   (fb/map->BlobWrapper {:mtype "image/jpeg" :size 43 :blob :second})
+        state    (-> (fb/create-state)
+                     (fb/add-file {:id file-a :name "File A"})
+                     (fb/add-file-media params blob-a)
+                     (fb/close-file)
+                     (fb/add-file {:id file-b :name "File B"})
+                     (fb/add-file-media params blob-b))
+        row-a    (get-in state [::fb/file-media-registrations image-id file-a])
+        row-b    (get-in state [::fb/file-media-registrations image-id file-b])]
+    (t/is (= image-id (::fb/last-id state) (:id row-a) (:id row-b)))
+    (t/is (= file-a (:file-id row-a)))
+    (t/is (= file-b (:file-id row-b)))
+    (t/is (not= (:media-id row-a) (:media-id row-b)))
+    (t/is (= blob-a (get-in state [::fb/blobs (:media-id row-a)])))
+    (t/is (= blob-b (get-in state [::fb/blobs (:media-id row-b)])))
+    (t/is (= row-a (fb/get-file-media state file-a image-id)))
+    (t/is (= row-b (fb/get-file-media state file-b image-id)))
+    (t/is (nil? (fb/get-file-media state (uuid/next) image-id)))))
 
 (t/deftest add-shape-normalizes-path-name
   (let [file-id (uuid/next)

@@ -26,7 +26,9 @@
   (let [{:keys [type code target]} (ex-data cause)]
     (boolean
      (and (contains? #{:import :export} family)
-          (or (and (= type :validation) (= code :params-validation))
+          (or (and (= type :validation)
+                   (or (= code :params-validation)
+                       (and (= family :import) (= code :binfile-v1-disabled))))
               (and (= type :authentication) (= code :authentication-required))
               (and (= type :restriction) (= code :max-quote-reached)
                    (= target (case family

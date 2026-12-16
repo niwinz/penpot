@@ -20,9 +20,9 @@ The `.penpot` format (version 3) uses a ZIP container with JSON files for metada
 
 | Version | Description | Status |
 |---------|-------------|--------|
-| v1 | Custom binary format | Deprecated |
-| v2 | SQLite-based format | Removed (never released) |
-| v3 | ZIP + JSON format | **Current** |
+| v1 | Custom binary format | Deprecated; [import off by default](../../../configuration/#legacy-v1-imports) |
+| v2 | Historical format | Never released |
+| v3 | ZIP + JSON format | **Current** for import and export |
 
 ## File Structure
 
@@ -56,7 +56,7 @@ pencil.penpot (ZIP archive)
 
 ## Manifest Specification
 
-The `manifest.json` file is the root of the archive and contains metadata about the export.
+The `manifest.json` file is at the root of the v3 archive and contains metadata about the export. Its `version: 1` identifies the manifest schema, not the deprecated v1 binary format or the version to pass to the import API.
 
 ### Schema
 
@@ -81,7 +81,7 @@ The `manifest.json` file is the root of the archive and contains metadata about 
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `version` | integer | Yes | Format version (currently `1`) |
+| `version` | integer | Yes | Manifest schema version (currently `1`) |
 | `type` | string | Yes | Must be `"penpot/export-files"` |
 | `generatedBy` | string | No | Penpot version that created the file |
 | `refer` | string | No | Source system (typically `"penpot"`) |
@@ -490,9 +490,13 @@ Each storage object has:
 | `bucket` | string | No | Storage bucket label in the package; the importer chooses the destination bucket from the reference |
 | `hash` | string | No | Content hash (blake2b) |
 
-The export writes a `bucket` label for compatibility. The importer ignores this label, including unknown values, and chooses the destination bucket from the reference: media references use `file-media-object`, and object thumbnail references use `file-object-thumbnail`.
+The export writes a `bucket` label for compatibility. The importer ignores this label, including unknown or malformed values, and chooses the destination bucket from the reference: image originals and image thumbnails use `file-media-object`, while page and frame thumbnails use `file-object-thumbnail`.
 
-A referenced object must be included in the package; the importer rejects a missing object instead of resolving its identifier against existing storage. When references require the same content in different buckets, the importer stores an object for each required bucket. It does not persist objects that no imported reference uses.
+The importer never resolves a missing object against existing Storage. It rejects a missing page or frame thumbnail object and missing bytes for a declared non-image object. Image originals and optional image thumbnails follow the recovery rules below. When references require the same content in different buckets, the importer stores an object for each required bucket. It does not persist objects that no imported reference uses.
+
+The importer reads each JSON entry it uses as one UTF-8 value followed only by JSON whitespace. It checks the full decompressed length and ZIP CRC, and counts all the bytes against the configured text limits. A present but damaged entry is not a missing image.
+
+For a binary entry, the importer validates its normalized MIME type, decompressed size, ZIP CRC and declared hash, if any. For SVG, it then sanitizes the verified input before storing it and calculates a new hash from the sanitized bytes.
 
 #### Example
 
@@ -509,6 +513,18 @@ A referenced object must be included in the package; the importer rejects a miss
 ### Media References
 
 File media references are stored at `files/{file-id}/media/{media-id}.json`.
+
+The v3 reader rejects more than one accepted media entry with the same UUID in a single file, even when the entries point to the same original. It checks UUID identity rather than ZIP path spelling, before uploading objects to Storage. An older archive can still reuse a media UUID across different files.
+
+An export writes a media reference under each file that uses the image, including images used only by a library color or a catalog entry. Each file has its own media IDs, but rows in several files can point to the same binary object in `objects/`.
+
+Penpot can recover an exact image reference from another readable file, even if there is no library link. A current member of the same live, visible team can recover the image from a file marked for deletion when its project is live. This does not grant access to the marked design or change its deletion state.
+
+On v3 import, each design gets new media rows. A usable row under that design takes precedence. Otherwise, Penpot looks for the exact media ID under other files in the archive and uses the original only if it can identify it unambiguously. Candidates may point to one complete archive object, or to objects with identical verified content and the same normalized MIME type. Differences in dimensions or other descriptive fields do not make those originals ambiguous. Penpot does not look up missing media IDs on the destination instance.
+
+When there is no recoverable original, export and v3 import keep the surrounding design and use a transparent image where needed. Penpot omits a missing optional image thumbnail and keeps the original. When candidates for a recovered original disagree on its thumbnail, Penpot omits it rather than choosing one. Invalid or incomplete archive structures still fail validation.
+
+`files/{file-id}.json` can include an optional `mediaCatalog` array of UUIDs for that file's explicit image catalog. These UUIDs identify media entries, not the objects in `objects/`. The importer validates the list and rebuilds complete entries from the resulting file-local media rows. It omits unavailable images that only appear in the catalog and does not add images just because the design uses them. Older readers such as 2.20.0 ignore this field and retain their existing catalog behavior. They also have existing limits in remapping SVG image metadata and v1 catalog Storage pointers.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|

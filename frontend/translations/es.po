@@ -477,6 +477,14 @@ msgstr "Duplicar"
 msgid "dashboard.duplicate-multi"
 msgstr "Duplicar %s archivos"
 
+#: src/app/main/data/dashboard.cljs
+msgid "dashboard.duplicate-media-unavailable"
+msgstr "No se han podido duplicar estos archivos porque algunas imágenes no están disponibles: %s."
+
+#: src/app/main/data/dashboard.cljs
+msgid "dashboard.duplicate-project-media-unavailable"
+msgstr "No se ha podido duplicar este proyecto porque algunas imágenes no están disponibles."
+
 #: src/app/main/data/dashboard.cljs:573
 msgid "dashboard.duplicate-unsaved-changes"
 msgid_plural "dashboard.duplicate-unsaved-changes"
@@ -738,6 +746,13 @@ msgstr "Conectar bibliotecas seleccionadas"
 #: src/app/main/ui/dashboard/import.cljs:291
 msgid "dashboard.import.file-name-label"
 msgstr "Nombre del archivo"
+
+#: src/app/main/data/imports.cljs:120
+msgid "dashboard.import.import-error.binfile-v1-disabled"
+msgstr ""
+"Esta instancia de Penpot no admite archivos .penpot en formato v1. Para "
+"convertir este archivo, impórtalo en una versión o instancia de Penpot "
+"que acepte v1 y vuelve a exportarlo en formato v3."
 
 #: src/app/main/ui/dashboard/import.cljs:742
 msgid "dashboard.import.import-error.check-error"
@@ -6907,6 +6922,10 @@ msgstr "Imagen copiada al portapapeles"
 msgid "workspace.clipboard.image-copy-failed"
 msgstr "Error al copiar la imagen"
 
+#: src/app/main/data/workspace/clipboard.cljs
+msgid "workspace.clipboard.paste-images-failed"
+msgstr "No se ha pegado nada porque no se pudieron copiar algunas imágenes."
+
 #: src/app/main/ui/workspace/colorpicker.cljs:447
 msgid "workspace.colorpicker.color-picker"
 msgstr "Elegir color de la pantalla"
@@ -10473,6 +10492,10 @@ msgstr "Antes de la reparación automática, %s"
 #: src/app/main/ui/workspace/version_controls.cljs:60, src/app/main/ui/workspace/version_controls.cljs:64
 msgid "workspace.versions.restore-warning"
 msgstr "¿Quieres restaurar esta versión?"
+
+#: src/app/main/data/workspace/versions.cljs:396
+msgid "workspace.versions.restore-media-unavailable"
+msgstr "No se pudo restaurar esta versión porque algunas imágenes no están disponibles. La versión actual no ha cambiado."
 
 #: src/app/main/ui/workspace/sidebar.cljs:287
 msgid "workspace.versions.tab.actions"

@@ -24,6 +24,7 @@
    [app.rpc.climit :as climit]
    [app.rpc.commands.files :as files]
    [app.rpc.doc :as-alias doc]
+   [app.rpc.helpers :as rph]
    [app.rpc.quotes :as quotes]
    [app.storage :as sto]
    [app.storage.tmp :as tmp]
@@ -38,6 +39,37 @@
    :height 100
    :quality 85
    :format :jpeg})
+
+(def ^:private max-owned-media-ids 100)
+
+(def ^:private schema:get-owned-file-media-ids
+  [:map {:closed true}
+   [:file-id ::sm/uuid]
+   [:ids [:string {:min 36 :max (dec (* max-owned-media-ids 37))}]]])
+
+(sv/defmethod ::get-owned-file-media-ids
+  "Return the requested live media IDs that belong to the editable file.
+  This does not confirm that the underlying storage objects are readable."
+  {::doc/added "2.21"
+   ::audit/skip true
+   ::sm/params schema:get-owned-file-media-ids
+   ::sm/result [:vector ::sm/uuid]}
+  [{:keys [::db/pool]} {:keys [::rpc/profile-id file-id ids]}]
+  (let [ids (mapv uuid/parse* (.split ^String ids "," -1))]
+    (when-not (and (<= 1 (count ids) max-owned-media-ids) (every? some? ids))
+      (ex/raise :type :validation
+                :code :params-validation
+                :hint "get-owned-file-media-ids requires comma-separated UUIDs"))
+    (-> (db/transact! pool
+                      (fn [conn]
+                        (files/check-edition-permissions! conn profile-id file-id)
+                        (into [] (map :id)
+                              (db/exec! conn
+                                        ["SELECT id FROM file_media_object
+                                           WHERE file_id = ? AND deleted_at IS NULL AND id = ANY(?::uuid[])"
+                                         file-id (db/create-array conn "uuid" ids)])))
+                      {:read-only true :isolation :repeatable-read})
+        (rph/with-header "cache-control" "no-store"))))
 
 ;; --- Create File Media object (upload)
 

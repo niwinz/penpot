@@ -151,7 +151,7 @@
                       (assoc-in [:app.storage/storage ::sto/backends :s3] backend)
                       (assoc ::bfc/file-ids #{(:id file)}
                              ::bfc/export-type :detach-libraries
-                             ::profile-id (:id profile)))]
+                             ::bfc/profile-id (:id profile)))]
           (f cfg source twin bytes requests))))))
 
 (t/deftest missing-twin-exports-source-bytes
@@ -200,7 +200,7 @@
 (t/deftest s3-failure-makes-export-job-fail-without-resource
   (with-export (error-response 503 "ServiceUnavailable")
     (fn [cfg _ twin _ requests]
-      (let [profile    {:id (::profile-id cfg)}
+      (let [profile    {:id (::bfc/profile-id cfg)}
             out        (#'job-test/create-export-binfile-job profile (::bfc/file-ids cfg))
             job-id     (get-in out [:result :id])
             count-before (count (th/db-exec! ["SELECT id FROM storage_object"]))

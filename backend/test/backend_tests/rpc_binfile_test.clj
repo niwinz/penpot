@@ -7,13 +7,18 @@
 (ns backend-tests.rpc-binfile-test
   (:require
    [app.binfile.common :as bfc]
+   [app.binfile.v1 :as v1]
    [app.binfile.v3 :as bf.v3]
    [app.common.schema :as sm]
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
+   [app.http.debug :as debug]
+   [app.http.session :as session]
    [app.rpc :as-alias rpc]
    [app.rpc.commands.binfile :as binfile]
+   [app.rpc.commands.management :as management]
+   [app.rpc.commands.media :as media]
    [app.storage.tmp :as tmp]
    [backend-tests.helpers :as th]
    [clojure.test :as t]
@@ -191,6 +196,70 @@
   (->> (:call-args-list @mock)
        (map second)
        (filter #(= "import-binfile" (:name %)))))
+
+(t/deftest declared-v1-is-rejected-before-sse-assembly
+  (let [profile (th/create-profile* 1)
+        result  (binding [cf/flags (disj cf/flags :binfile-v1-import)]
+                  (th/command! {::th/type :import-binfile
+                                ::rpc/profile-id (:id profile)
+                                :project-id (:default-project-id profile)
+                                :name "disabled"
+                                :version 1
+                                :upload-id (uuid/next)}))]
+    ;; This session does not exist; assembly would return not-found.
+    (t/is (= :binfile-v1-disabled (th/ex-code (:error result))))))
+
+(defn- v1-header-file
+  []
+  (let [path (tmp/tempfile* :suffix ".penpot")]
+    (binding [v1/*position* (atom 0)]
+      (with-open [out (io/output-stream path)]
+        (v1/write-header! out :v1)))
+    path))
+
+(t/deftest detected-disabled-v1-removes-the-assembled-sse-input
+  (let [profile (th/create-profile* 1)
+        path    (v1-header-file)]
+    (with-redefs [media/assemble-chunks
+                  (fn [_ _ _ _ notify]
+                    (notify path)
+                    {:path path :filename "archive.penpot" :size (fs/size path)})]
+      (let [result (binding [cf/flags (disj cf/flags :binfile-v1-import)]
+                     (th/command! {::th/type :import-binfile
+                                   ::rpc/profile-id (:id profile)
+                                   :project-id (:default-project-id profile)
+                                   :name "disabled"
+                                   :upload-id (uuid/next)}))]
+        (t/is (= :binfile-v1-disabled (th/ex-code (:error result))))
+        (t/is (not (fs/exists? path)))))))
+
+(t/deftest disabled-v1-template-import-cannot-create-a-file
+  (let [profile (th/create-profile* 1)
+        path    (v1-header-file)]
+    (try
+      (with-open [input (io/input-stream path)]
+        (binding [cf/flags (disj cf/flags :binfile-v1-import)]
+          (t/is (= :binfile-v1-disabled
+                   (try (management/clone-template th/*system*
+                                                   {:profile-id (:id profile)
+                                                    :project-id (:default-project-id profile)
+                                                    :team-id (:default-team-id profile)}
+                                                   input)
+                        (catch Exception cause (th/ex-code cause)))))))
+      (t/is (empty? (th/db-query :file {:project-id (:default-project-id profile)})))
+      (finally (fs/delete path)))))
+
+(t/deftest disabled-v1-debug-import-cannot-create-a-file
+  (let [profile (th/create-profile* 1)
+        path    (v1-header-file)]
+    (try
+      (binding [cf/flags (disj cf/flags :binfile-v1-import)]
+        (t/is (= :binfile-v1-disabled
+                 (try (debug/import-handler th/*system* {::session/profile-id (:id profile)
+                                                         :params {:file {:path path}}})
+                      (catch Exception cause (th/ex-code cause))))))
+      (t/is (empty? (th/db-query :file {:project-id (:default-project-id profile)})))
+      (finally (fs/delete path)))))
 
 (t/deftest import-binfile-rechecks-edit-permission-when-the-stream-runs
   (let [owner      (th/create-profile* 1)

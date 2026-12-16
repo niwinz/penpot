@@ -55,6 +55,39 @@ test("create context with two file", () => {
   assert.equal(file.data.pages.length, 0)
 });
 
+test("getMediaAsImage finds a unique registration in another file", () => {
+  const context = penpot.createBuildContext();
+  const params = { name: "Image", width: 8, height: 4 };
+
+  context.addFile({ name: "Source" });
+  const id = context.addFileMedia(params, new Blob(["image"], { type: "image/png" }));
+  assert.match(id, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+  context.closeFile();
+  context.addFile({ name: "Consumer" });
+
+  assert.deepEqual(context.getMediaAsImage(id), { ...params, id, mtype: "image/png" });
+});
+
+test("getMediaAsImage uses the local registration and does not guess between files", () => {
+  const context = penpot.createBuildContext();
+  const id = context.genId();
+  const first = { id, name: "First", width: 8, height: 4 };
+  const second = { id, name: "Second", width: 2, height: 3 };
+
+  context.addFile({ name: "First file" });
+  assert.equal(context.addFileMedia(first, new Blob(["first"], { type: "image/png" })), id);
+  assert.deepEqual(context.getMediaAsImage(id), { ...first, mtype: "image/png" });
+  context.closeFile();
+
+  context.addFile({ name: "Second file" });
+  assert.equal(context.addFileMedia(second, new Blob(["second"], { type: "image/jpeg" })), id);
+  assert.deepEqual(context.getMediaAsImage(id), { ...second, mtype: "image/jpeg" });
+  context.closeFile();
+
+  context.addFile({ name: "Third file" });
+  assert.equal(context.getMediaAsImage(id), null);
+});
+
 test("create context with two file and relation between", () => {
   const context = penpot.createBuildContext();
 

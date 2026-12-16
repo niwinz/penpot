@@ -586,6 +586,14 @@
 
 (defrecord BlobWrapper [mtype size blob])
 
+(defn get-file-media
+  "Get the file's registration, or the only registration for id if none is local."
+  [state file-id id]
+  (let [registrations (get-in state [::file-media-registrations id])]
+    (or (get registrations file-id)
+        (when (= 1 (count registrations))
+          (val (first registrations))))))
+
 (defn add-file-media
   [state params blob]
   (assert (instance? BlobWrapper blob) "expect blob to be wrapped")
@@ -599,7 +607,18 @@
         {:keys [id width height name]}
         (-> params
             (update :id default-uuid)
-            (check-add-file-media))]
+            (check-add-file-media))
+
+        file-media
+        {:id id
+         :created-at (dt/now)
+         :name name
+         :width width
+         :height height
+         :file-id file-id
+         :media-id media-id
+         :is-local true
+         :mtype (get blob :mtype)}]
 
     (-> state
         (update ::blobs assoc media-id blob)
@@ -608,15 +627,5 @@
                  :bucket "file-media-object"
                  :content-type (get blob :mtype)
                  :size (get blob :size)})
-        (update ::file-media assoc id
-                {:id id
-                 :created-at (dt/now)
-                 :name name
-                 :width width
-                 :height height
-                 :file-id file-id
-                 :media-id media-id
-                 :is-local true
-                 :mtype (get blob :mtype)})
-
+        (assoc-in [::file-media-registrations id file-id] file-media)
         (assoc ::last-id id))))
