@@ -10,6 +10,7 @@
   (:require
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.exceptions :as ex]
    [app.common.logging :as l]
    [app.common.schema :as sm]
    [app.common.time :as ct]
@@ -157,11 +158,37 @@
                             {::db/return-keys false})
                 (db/get-update-count))]
     (when-not (pos? res)
-      ;; The pending row disappeared while the blob was being written
-      ;; (e.g. reclaimed by :storage-pending-gc); make it observable.
-      (l/wrn :hint "unable to promote storage object, pending row not found"
+      (l/wrn :hint "unable to record storage repair, object row not found"
              :id (str (:id object))))
     res))
+
+(def ^:private sql:lock-pending-upload
+  "SELECT id FROM storage_object
+    WHERE id = ? AND status = 'pending'
+      FOR UPDATE")
+
+(def ^:private sql:promote-pending-upload
+  "UPDATE storage_object SET status = 'valid'
+    WHERE id = ? AND status = 'pending'
+    RETURNING id")
+
+(defn- write-pending-upload
+  [{:keys [::db/conn]} backend {:keys [id] :as object} content]
+  (when-not (db/exec-one! conn [sql:lock-pending-upload id])
+    (ex/raise :type :internal
+              :code :pending-upload-unavailable
+              :hint "pending storage object is no longer available for upload"
+              :id id))
+  ;; Hold the same row lock as pending GC until the write and promotion
+  ;; commit. The pending row itself was committed before this transaction.
+  ;; Storage I/O can be active for longer than the database idle timeout.
+  (db/exec-one! conn ["SET LOCAL idle_in_transaction_session_timeout = 0"])
+  (impl/put-object backend object content)
+  (when-not (db/exec-one! conn [sql:promote-pending-upload id])
+    (ex/raise :type :internal
+              :code :pending-upload-unavailable
+              :hint "pending storage object could not be promoted"
+              :id id)))
 
 (defn row->storage-object [res]
   (let [mdata (or (some-> (:metadata res) (stsch/decode-metadata)) {})]
@@ -348,10 +375,9 @@
                                 :touched-at touched-at
                                 :status "pending"})
             object (row->storage-object row)]
-        (impl/put-object backend' object content)
+        (db/tx-run! {::db/pool pool} write-pending-upload backend' object content)
         (emit-op! storage "put" bucket)
         (emit-dedup! storage (if dedupable? :miss :skip) bucket)
-        (promote-object! storage object)
         object))))
 
 (defn touch-object!
@@ -391,16 +417,16 @@
        result))))
 
 (defn get-object-bytes
-  "Returns a byte array of object content."
-  ([storage object]
-   (get-object-bytes storage object nil))
-  ([storage object options]
-   (assert (valid-storage? storage))
-   (when (readable? object options)
-     (let [result (-> (impl/resolve-backend storage (:backend object))
-                      (impl/get-object-bytes object))]
-       (emit-op! storage "get-bytes" (-> object meta :bucket) object)
-       result))))
+  "Return object bytes. `::normalize-missing` normalizes S3 missing keys."
+  [storage object & {:keys [::normalize-missing] :as options}]
+  (assert (valid-storage? storage))
+  (when (readable? object options)
+    (let [backend (impl/resolve-backend storage (:backend object))
+          result  (impl/get-object-bytes (cond-> backend
+                                           normalize-missing (assoc ::normalize-missing true))
+                                         object)]
+      (emit-op! storage "get-bytes" (-> object meta :bucket) object)
+      result)))
 
 (defn get-object-url
   ([storage object]

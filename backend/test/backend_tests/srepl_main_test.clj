@@ -18,6 +18,7 @@
    [app.rpc :as-alias rpc]
    [app.rpc.commands.files :as files]
    [app.srepl.cli :as cli]
+   [app.srepl.helpers :as srepl-helpers]
    [app.srepl.main :as srepl]
    [app.system :as sys]
    [backend-tests.helpers :as th]
@@ -161,9 +162,9 @@
     (with-redefs [sys/system th/*system*
                   mbus/pub! (fn [_ & {:keys [message]}]
                               (swap! published conj message))]
-      (let [vern (srepl/restore-file-snapshot! file-id :id (:id snapshot))
-            row  (th/db-get :file {:id file-id} {::db/remove-deleted false})]
-        (t/is (= {:revn 1 :vern vern} (select-keys row [:revn :vern])))
+      (let [error (get-restore-error #(srepl/restore-file-snapshot! file-id :id (:id snapshot)))
+            row   (th/db-get :file {:id file-id} {::db/remove-deleted false})]
+        (t/is (= :object-not-found (:code error)))
         (t/is (some? (:deleted-at row)))
         (t/is (empty? @published))))))
 
@@ -185,6 +186,69 @@
                         (t/is (empty? @published)))))))
     (t/is (= before (get-file-head th/*system* file-id)))
     (t/is (empty? @published))))
+(t/deftest srepl-snapshot-restore-rejects-an-expired-file
+  (with-redefs [sys/system th/*system*]
+    (let [profile  (th/create-profile* 1)
+          file-id  (create-snapshot-test-file profile 1)
+          snapshot (create-snapshot file-id {:label "Operator backup" :created-by "system"})
+          deadline (ct/truncate (ct/in-past "1h") :micros)]
+      (th/db-update! :file {:deleted-at deadline} {:id file-id})
+      (t/is (= :object-not-found
+               (:code (get-restore-error #(srepl/restore-file-snapshot! file-id :id (:id snapshot))))))
+      (t/is (= deadline (:deleted-at (th/db-get :file {:id file-id} {::db/remove-deleted false})))))))
+
+(t/deftest team-snapshot-restore-rejects-missing-and-ambiguous-backups-before-writing
+  (let [profile (th/create-profile* 1)
+        team-id (:default-team-id profile)
+        file-a  (create-snapshot-test-file profile 1)
+        file-b  (create-snapshot-test-file profile 2)
+        label   "Before maintenance"
+        calls   (atom [])
+        restore #(db/tx-run! th/*system* srepl-helpers/restore-team-snapshot! team-id label)]
+    (create-snapshot file-a {:label label :created-by "admin"})
+    (create-snapshot file-b {:label label :created-by "admin" :deleted-at (ct/in-past "1h")})
+    (with-redefs [fsnap/restore! (fn [& args] (swap! calls conj args))]
+      (let [error (get-restore-error restore)]
+        (t/is (= :incomplete-team-snapshot (:code error)))
+        (t/is (= [file-b] (:file-ids error))))
+      (save-page-name profile file-a "Second administrative copy")
+      (save-page-name profile file-b "Available administrative copy")
+      (create-snapshot file-a {:label label :created-by "admin"})
+      (create-snapshot file-b {:label label :created-by "admin"})
+      (let [error (get-restore-error restore)]
+        (t/is (= :ambiguous-team-snapshot (:code error)))
+        (t/is (= [file-a] (:file-ids error))))
+      (t/is (empty? @calls)))))
+
+(t/deftest team-snapshot-restore-rolls-back-earlier-files-if-a-later-payload-disappears
+  (let [profile   (th/create-profile* 1)
+        team-id   (:default-team-id profile)
+        files     [(create-snapshot-test-file profile 1) (create-snapshot-test-file profile 2)]
+        get-heads #(mapv (partial get-file-head th/*system*) files)
+        original  (zipmap files (map :page-name (get-heads)))
+        label     "Before maintenance"
+        restore   fsnap/restore!
+        restored  (volatile! nil)]
+    (t/is (= 2 (count (:created (db/tx-run! th/*system* srepl-helpers/take-team-snapshot! team-id label)))))
+    (doseq [file-id files]
+      (save-page-name profile file-id "Edited after backup"))
+    (let [before (get-heads)
+          error  (with-redefs [fsnap/restore!
+                               (fn [cfg file-id snapshot-id & opts]
+                                 (if-let [first-file @restored]
+                                   (do
+                                     (t/is (not= first-file file-id))
+                                     (t/is (= (original first-file) (:page-name (get-file-head cfg first-file))))
+                                     (t/is (= before (get-heads)))
+                                     (th/db-force-delete :file-data {:file-id file-id :id snapshot-id})
+                                     (apply restore cfg file-id snapshot-id opts))
+                                   (let [result (apply restore cfg file-id snapshot-id opts)]
+                                     (vreset! restored file-id)
+                                     result)))]
+                   (get-restore-error #(db/tx-run! th/*system* srepl-helpers/restore-team-snapshot! team-id label)))]
+      (t/is (= :snapshot-without-data (:code error)))
+      (t/is (= (set files) (set [@restored (:file-id error)])))
+      (t/is (= before (get-heads))))))
 
 (t/deftest legacy-admin-backups-are-listed-in-srepl-but-not-exposed-by-public-rpcs
   (with-redefs [sys/system th/*system*]

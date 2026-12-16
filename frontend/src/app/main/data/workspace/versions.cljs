@@ -11,6 +11,8 @@
    [app.common.logging :as log]
    [app.common.schema :as sm]
    [app.common.time :as ct]
+   [app.common.transit :as transit]
+   [app.common.types.objects-map :as omap]
    [app.common.uuid :as uuid]
    [app.main.data.changes :as dch]
    [app.main.data.event :as ev]
@@ -24,6 +26,7 @@
    [app.main.data.workspace.reflow :as wrf]
    [app.main.data.workspace.shapes :as dwsh]
    [app.main.features :as features]
+   [app.main.features.pointer-map :as fpmap]
    [app.main.refs :as refs]
    [app.main.repo :as rp]
    [app.main.store :as st]
@@ -486,6 +489,29 @@
 ;; PREVIEW VERSION EVENTS
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+(defn- contains-pointer?
+  [value]
+  (cond
+    (transit/pointer? value) true
+    (omap/objects-map? value)
+    (boolean (some (fn [[k encoded]]
+                     (or (contains-pointer? k)
+                         (contains-pointer? (transit/decode-str encoded))))
+                   (omap/get-data value)))
+    (map? value) (boolean (some (fn [[k v]] (or (contains-pointer? k)
+                                                (contains-pointer? v)))
+                                value))
+    (coll? value) (boolean (some contains-pointer? value))
+    :else false))
+
+(defn- validate-preview
+  [snapshot]
+  ;; Inspect encoded ObjectsMap entries without filling their lazy cache.
+  ;; A nested pointer cannot be resolved by resolve-file's one-level pass.
+  (when (contains-pointer? (:data snapshot))
+    (throw (ex-info "snapshot contains unresolved fragments" {})))
+  snapshot)
+
 (defn- apply-snapshot
   "Swap the file data in app state with the provided snapshot-file
   response. Used by the version preview feature to show historical
@@ -541,8 +567,15 @@
       (watch [_ state stream]
         (when (active-session? state :preview token)
           (let [file-id (:current-file-id state)
-                features (features/get-enabled-features state (:current-team-id state))]
-            (->> (rp/cmd! :get-file-snapshot {:file-id file-id :id id :features features})
+                features (features/get-enabled-features state (:current-team-id state))
+                params {:file-id file-id :id id :features features}]
+            (->> (rp/cmd! :get-file-snapshot (assoc params :include-pointers true))
+                 (rx/mapcat (fn [snapshot]
+                              (->> (fpmap/resolve-file snapshot)
+                                   (rx/map validate-preview)
+                                   (rx/catch (fn [_]
+                                               (->> (rp/cmd! :get-file-snapshot (assoc params :materialize-nested true))
+                                                    (rx/map validate-preview)))))))
                  (rx/map #(apply-snapshot token %))
                  (rx/catch (fn [err]
                              (log/error :hint "failed to load snapshot" :cause err :file-id file-id :snapshot-id id)

@@ -397,17 +397,27 @@
       (t/is (= :data-validation (:code (jobs/decode-job-error (:error row)))))
       (t/is (zero? (:retry-num row))))))
 
-(t/deftest runner-completes-a-paused-file-gc-scheduler-without-retry
-  (let [cfg (assoc (make-cfg nil) ::jobs/defs (jobs/get-defs th/*system*))
-        id  (jobs/submit cfg {::jobs/name :file-gc-scheduler
-                              ::jobs/queue :runner-test
-                              ::jobs/params {:min-age "1h"}})]
-    (run-one cfg)
+(t/deftest runner-executes-the-file-gc-scheduler-for-pending-fragment-checks
+  (let [cfg     (assoc (make-cfg nil) ::jobs/defs (jobs/get-defs th/*system*))
+        profile (th/create-profile* 1)
+        file-id (:id (th/create-file* 1 {:profile-id (:id profile)
+                                         :project-id (:default-project-id profile)}))
+        check   {:file-id file-id :gc "fragments"}
+        id      (jobs/submit cfg {::jobs/name :file-gc-scheduler
+                                  ::jobs/queue :runner-test
+                                  ::jobs/params {}})]
+    (th/db-insert! :file-gc-pending (assoc check :next-attempt-at (ct/in-past "1h")))
+    (binding [cf/flags (conj cf/flags :feature-fdata-pointer-map)]
+      (run-one cfg))
     (let [{:keys [status retry-num result error]} (jobs/get-job cfg id)]
       (t/is (= "completed" status))
       (t/is (zero? retry-num))
       (t/is (nil? result))
-      (t/is (nil? error)))))
+      (t/is (nil? error)))
+    (let [job (th/db-get :job {:name "file-fragments-gc" :label (str file-id)})]
+      (t/is (= "new" (:status job)))
+      (t/is (= {:file-id (str file-id)} (db/decode-json-pgobject (:params job)))))
+    (t/is (some? (th/db-get :file-gc-pending check)))))
 
 (t/deftest runner-completes-a-paused-file-gc-job-without-retry
   (let [cfg (assoc (make-cfg nil) ::jobs/defs (jobs/get-defs th/*system*))

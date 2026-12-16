@@ -4,7 +4,7 @@
 
 | RPC producer | Locks and transaction boundary |
 | --- | --- |
-| File and tagged object thumbnails | Upload first; shared file, project and team locks through insert or reactivation. |
+| File and tagged object thumbnails | Upload first; shared file, project and team locks through insert or reactivation. Whole-file thumbnail publication unconditionally registers a `file-thumbnail` check in the same transaction. |
 | Direct, URL and assembled media uploads | Prepare and upload first; file write lock and shared parent locks through insert and file update. Assembly consumes the upload session in the same transaction. |
 | Media clone | Check source read permission; shared destination file and parent locks through insert. |
 | Save, including media references, fragments, revisions and automatic snapshots | File advisory lock then exclusive file row read as before. Before writing, lock the team for sharing, or for writing when adding team features; validate the expected live path and edit permission in one SQL snapshot without locking the project. A later move, deletion or permission change does not cancel the in-flight save. Record the project timestamp in the save transaction for deferred processing, even if the project is later marked; the worker preserves the mark and the timestamp survives restore. |

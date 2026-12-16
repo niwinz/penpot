@@ -21,6 +21,7 @@
    [app.db :as db]
    [app.db.sql :as-alias sql]
    [app.features.fdata :as fdata]
+   [app.features.file-gc-pending :as pending]
    [app.features.file-lifecycle :as lifecycle]
    [app.loggers.audit :as-alias audit]
    [app.loggers.webhooks :as-alias webhooks]
@@ -266,14 +267,15 @@
   [{:keys [::sto/storage] :as cfg} profile-id file-id object-id media tag]
   (let [timestamp (ct/now)
         media     (persist-thumbnail! storage media timestamp)
-        [th1 th2] (db/tx-run! cfg (fn [{:keys [::db/conn]}]
+        [th1 th2] (db/tx-run! cfg (fn [{:keys [::db/conn] :as cfg}]
                                     (lifecycle/lock-live-file-path conn file-id)
                                     (files/check-edition-permissions! conn profile-id file-id)
                                     (let [th1 (db/exec-one! conn [sql:get-file-object-thumbnail file-id object-id tag])
                                           th2 (db/exec-one! conn [sql:create-file-object-thumbnail
                                                                   file-id object-id tag
                                                                   (:id media)
-                                                                  timestamp])]
+                                                                  (ct/now)])]
+                                      (pending/register-object-thumbnail cfg file-id (ct/now))
                                       [th1 th2])))]
 
     (when (and (some? th1)
@@ -431,7 +433,7 @@
           revn    (:revn params)
 
           result  (db/tx-run! cfg
-                              (fn [{:keys [::db/conn]}]
+                              (fn [{:keys [::db/conn] :as cfg}]
                                 (lifecycle/lock-live-file-path conn file-id)
                                 (files/check-edition-permissions! conn profile-id file-id)
                                 (let [thumb (db/get* conn :file-thumbnail
@@ -441,7 +443,8 @@
                                   (if (some? thumb)
                                     (do
                                       (when (not= (:id media) (:media-id thumb))
-                                        (sto/touch-object! storage (:media-id thumb)))
+                                        (sto/touch-object! (sto/resolve cfg ::db/reuse-conn true)
+                                                           (:media-id thumb)))
                                       (db/update! conn :file-thumbnail
                                                   {:media-id (:id media)
                                                    :deleted-at nil
@@ -456,6 +459,7 @@
                                                  :deleted-at nil
                                                  :props props
                                                  :media-id (:id media)}))
+                                  (pending/register-file-thumbnail cfg file-id)
                                   media)))]
 
       (when result

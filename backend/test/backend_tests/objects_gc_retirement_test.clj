@@ -79,7 +79,7 @@
                                     {:status "aborted"}
                                     {:status "failed"}
                                     {:tenant "another-tenant"}
-                                    {:name "file-history-gc"}
+                                    {:name "file-snapshots-gc"}
                                     {:name "delete-object"
                                      :queue "default"
                                      :params (db/json {:object :snapshot})}
@@ -241,13 +241,13 @@
       (try
         (t/is (= workers @started))
         (t/is (every? #(th/db-get :scheduled-task {:id %})
-                      ["file-history-gc" "file-assets-gc"
+                      ["file-snapshots-gc" "file-assets-gc" "purge-file-media-objects"
                        "upload-sessions-gc" "purge-team-font-variant-scheduler"]))
         (t/is (nil? (th/db-get :scheduled-task {:id "file-data-gc"})))
         (finally
           (ig/halt! system))))))
 
-(t/deftest unclaimed-legacy-jobs-do-not-prevent-history-and-file-purge
+(t/deftest unclaimed-legacy-jobs-do-not-prevent-snapshot-and-file-purge
   (let [cfg       (get-cfg)
         profile   (th/create-profile* 1)
         opts      {:profile-id (:id profile) :project-id (:default-project-id profile)}
@@ -269,7 +269,9 @@
         (t/is (= "new" (:status (jobs/get-job cfg (:id job)))))
         (t/is (empty? (get-ledger job))))
       (t/is (nil? (:deleted-at (th/db-get :file-data {:file-id file-id :id snap-id} {::db/remove-deleted false}))))
-      (t/is (= {:processed 1} (th/run-task! :file-history-gc {})))
+      (t/is (= {:scheduled 1} (th/run-task! :file-snapshots-gc)))
+      (let [job (first (th/db-query :job {:name "purge-file-snapshot" :status "new"}))]
+        (t/is (= "completed" (:status (th/execute-job th/*system* job)))))
       (t/is (nil? (th/db-get :file-data {:file-id file-id :id snap-id} {::db/remove-deleted false})))
       (t/is (= {:admitted 1} (th/run-task! :purge-file-scheduler {})))
       (let [job (first (th/db-query :job {:name "purge-file" :status "new"}))]

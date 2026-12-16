@@ -41,6 +41,7 @@
    [app.storage.tmp :as tmp]
    [app.tasks.file-gc :as fgc]
    [app.util.blob :as blob]
+   [app.util.pointer-map :as pmap]
    [app.util.services :as sv]
    [app.worker.runner :as runner]
    [clojure.java.io :as io]
@@ -235,6 +236,7 @@
                            :app.worker/reconciler
                            :app.loggers.audit.consumers.nexus/consumer
                            :app.loggers.audit.consumers.admin-console/consumer
+                           :app.loggers.audit.consumers.file-change/consumer
                            :app.loggers.audit.consumers.telemetry/consumer)
                    (remove-job-runners))
         _      (ig/load-namespaces system)
@@ -820,14 +822,37 @@
         row       (jobs/get-job *system* job-id)]
     (:result (execute-job *system* row))))
 
+(defn run-file-purge
+  "Run a durable purge-file job with a current-state reason."
+  ([file-id]
+   (run-file-purge file-id {:type :file :id file-id}))
+  ([file-id root]
+   (let [job-id (jobs/submit *system* {::jobs/name :purge-file
+                                       ::jobs/queue :purge
+                                       ::jobs/replay-safe true
+                                       ::jobs/params (cond-> {:file-id file-id
+                                                              :reason {:version 1 :root root}}
+                                                       (= :project (:type root))
+                                                       (assoc :project-id (:id root)))})]
+     (execute-job *system* {:id job-id}))))
+
 (defn run-pending-restore
   "Run the pending restore through the PostgreSQL worker."
   []
-  (let [rows (db/exec! *system* ["select * from job where name = ? and status = 'new'"
+  (let [rows (db/exec! *system* ["SELECT id FROM job
+                                  WHERE name = ? AND delivery_mode = 'postgres'
+                                    AND status IN ('new', 'retry')"
                                  "restore-deleted-team-files"])]
     (when-not (= 1 (count rows))
       (throw (ex-info "Expected one pending restore job" {:count (count rows)})))
     (execute-job *system* (first rows))))
+
+(defn expire-job-attempt
+  "Move a running PostgreSQL fixture's lease into the past without reconciling it."
+  [job-id]
+  (db/exec-one! *pool* ["UPDATE job SET lease_until = clock_timestamp() - interval '1 second'
+                        WHERE id = ? AND delivery_mode = 'postgres' AND status = 'running'"
+                        job-id]))
 
 (def sql:pending-jobs
   "select * from job
@@ -964,6 +989,12 @@
   (let [data (ex-data e)]
     (= code (:code data))))
 
+(defn fragment-pointer
+  ([file-id fragment-id]
+   (pmap/create fragment-id {:file-id file-id :kind :components :created-at (ct/now)}))
+  ([file-id fragment-id page-id]
+   (pmap/create fragment-id {:file-id file-id :kind :page :page-id page-id :created-at (ct/now)})))
+
 (defn ex-with-code?
   [e code]
   (let [data (ex-data e)]
@@ -1011,6 +1042,11 @@
   [sql]
   (db/exec-one! *pool* sql))
 
+(defn get-db-time
+  "Read PostgreSQL's clock for tests that exercise deadlines enforced in SQL."
+  []
+  (:now (db-exec-one! ["SELECT clock_timestamp() AS now"])))
+
 (defn db-delete!
   [& params]
   (apply db/delete! *pool* params))
@@ -1022,10 +1058,6 @@
 (defn db-insert!
   [& params]
   (apply db/insert! *pool* params))
-
-(defn db-delete!
-  [& params]
-  (apply db/delete! *pool* params))
 
 (defn db-force-delete
   "Deletes rows whose table is guarded by `raise_deletion_protection`,

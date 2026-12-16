@@ -48,7 +48,7 @@
   (t/is (= {:deleted false} (th/run-legacy-purge :team default-team-id)))
   (t/is (= {:deleted false} (th/run-legacy-purge :project default-project-id)))
   (t/is (= {:deleted false} (th/run-legacy-purge :file file-id)))
-  (t/is (= {:processed 0} (th/run-task! :file-history-gc))))
+  (t/is (= {:scheduled 0} (th/run-task! :file-snapshots-gc))))
 
 
 (t/deftest clean-email

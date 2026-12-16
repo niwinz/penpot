@@ -7,6 +7,7 @@
 (ns backend-tests.rpc-file-test
   (:require
    [app.binfile.common :as bfc]
+   [app.common.exceptions :as ex]
    [app.common.features :as cfeat]
    [app.common.files.changes-builder :as pcb]
    [app.common.files.migrations :as fmg]
@@ -24,6 +25,7 @@
    [app.db :as db]
    [app.db.sql :as sql]
    [app.features.fdata :as fdata]
+   [app.features.file-changes :as fchanges]
    [app.features.library-purge :as libraries]
    [app.http :as http]
    [app.jobs :as jobs]
@@ -33,12 +35,27 @@
    [app.rpc.commands.files :as files]
    [app.rpc.quotes :as quotes]
    [app.storage :as sto]
+   [app.storage.impl :as sti]
+   [app.storage.s3 :as-alias s3]
+   [app.tasks.file-purge-data :as purge-data]
    [app.util.blob :as blob]
    [app.util.pointer-map :as pmap]
+   [backend-tests.fixtures.blobs :as fixtures]
    [backend-tests.helpers :as th]
    [clojure.test :as t]
    [cuerdas.core :as str]
-   [mockery.core :refer [with-mocks]]))
+   [mockery.core :refer [with-mocks]])
+  (:import
+   com.github.luben.zstd.ZstdException
+   java.net.SocketTimeoutException
+   java.util.Arrays
+   java.util.concurrent.CompletableFuture
+   software.amazon.awssdk.core.async.AsyncResponseTransformer
+   software.amazon.awssdk.services.s3.model.GetObjectRequest
+   software.amazon.awssdk.services.s3.model.NoSuchKeyException
+   software.amazon.awssdk.services.s3.model.S3Exception
+   software.amazon.awssdk.services.s3.presigner.S3Presigner
+   software.amazon.awssdk.services.s3.S3AsyncClient))
 
 (t/use-fixtures :once th/state-init)
 (t/use-fixtures :each th/database-reset)
@@ -338,7 +355,8 @@
     ;; Snapshots share fragment rows with the live file; drop them so
     ;; this GC-mechanics test asserts only on unreferenced fragments
     ;; (snapshot retention itself is covered in file-pointer-snapshot-test).
-    (th/db-exec! ["DELETE FROM file_change WHERE file_id = ? AND label IS NOT NULL" (:id file)])
+    (th/db-exec! ["DELETE FROM file_change WHERE file_id = ? AND kind = ?"
+                  (:id file) fchanges/snapshot-kind])
     (th/db-delete! :file-data {:file-id (:id file) :type "snapshot"})
 
     ;; The file-gc should mark for remove unused fragments
@@ -381,7 +399,8 @@
 
     ;; Same snapshot cleanup as above: isolate GC mechanics from
     ;; snapshot retention.
-    (th/db-exec! ["DELETE FROM file_change WHERE file_id = ? AND label IS NOT NULL" (:id file)])
+    (th/db-exec! ["DELETE FROM file_change WHERE file_id = ? AND kind = ?"
+                  (:id file) fchanges/snapshot-kind])
     (th/db-delete! :file-data {:file-id (:id file) :type "snapshot"})
 
     ;; The file-gc should mark for remove unused fragments
@@ -502,13 +521,14 @@
       ;; The deleted shape's fragment is pinned by the automatic
       ;; snapshot taken before the deletion, and its media is still
       ;; referenced there too: nothing is marked, nothing to purge.
-      (t/is (= {:processed 0} (th/run-task! :file-assets-gc)))
-
+      (t/is (= 0 (:processed (th/run-task! :purge-file-media-objects))))
 
       ;; Expire both snapshots; their payloads have no independent deadline.
-      (th/db-exec! ["update file_change set deleted_at = now() where file_id = ? and label is not null" (:id file)])
+      (th/db-exec! ["update file_change set deleted_at = now() where file_id = ? and kind = ?"
+                    (:id file) fchanges/snapshot-kind])
 
-      (t/is (= {:processed 2} (th/run-task! :file-history-gc)))
+      (doseq [{:keys [id]} (th/db-query :file-change {:file-id (:id file) :kind fchanges/snapshot-kind})]
+        (th/run-task! :purge-file-snapshot {:file-id (:id file) :snapshot-id id}))
       (t/is (empty? (th/db-query :file-data {:file-id (:id file) :type "snapshot"}
                                  {::db/remove-deleted false})))
 
@@ -528,7 +548,7 @@
         ;; Orphaned page fragments remain until their future collector runs.
         (let [rows (th/db-query :file-data {:file-id (:id file) :type "fragment"})]
           (t/is (= 2 (count (filter :deleted-at rows)))))
-        (t/is (= {:processed 0} (th/run-task! :file-assets-gc)))
+        (t/is (= 0 (:processed (th/run-task! :purge-file-media-objects))))
 
         (let [rows (th/db-query :file-media-object {:file-id (:id file) :deleted-at nil})]
           (t/is (= #{(:id fmo1) (:id fmo2)} (into #{} (map :id) rows))))
@@ -694,17 +714,18 @@
       ;; snapshots taken before the deletion, and the media is still
       ;; referenced there too: nothing is marked, nothing to purge.
 
-      (t/is (= {:processed 0} (th/run-task! :file-assets-gc)))
+      (t/is (= 0 (:processed (th/run-task! :purge-file-media-objects))))
 
       ;; Drop the snapshots so only revision history names the media.
-      (th/db-exec! ["DELETE FROM file_change WHERE file_id = ? AND label IS NOT NULL" (:id file)])
+      (th/db-exec! ["DELETE FROM file_change WHERE file_id = ? AND kind = ?"
+                    (:id file) fchanges/snapshot-kind])
       (th/db-delete! :file-data {:file-id (:id file) :type "snapshot"})
 
       (t/is (true? (th/run-legacy-file-gc {:file-id (:id file)})))
       ;; The marked fragments remain; the media is still retained.
       (let [rows (th/db-query :file-data {:file-id (:id file) :type "fragment"})]
         (t/is (= 2 (count (filter :deleted-at rows)))))
-      (t/is (= {:processed 0} (th/run-task! :file-assets-gc)))
+      (t/is (= 0 (:processed (th/run-task! :purge-file-media-objects))))
 
       (let [rows (th/db-query :file-data {:file-id (:id file)
                                           :type "fragment"
@@ -3372,10 +3393,13 @@
         other    (uuid/next)
         hidden-blob (uuid/next)
         fragment-blob (uuid/next)]
-    (if root-only
-      (t/is (th/success? (th/command! {::th/type :delete-file
-                                       ::rpc/profile-id (:id profile) :id file-id})))
-      (th/db-update! :file {:deleted-at (ct/in-future {:days 7})} {:id file-id}))
+    (let [mark (ct/truncate (ct/now) :millisecond)]
+      (th/db-insert! :file-data (assoc same-fragment :type "fragment" :deleted-at mark))
+      (if root-only
+        (t/is (th/success? (th/command! {::th/type :delete-file
+                                         ::rpc/profile-id (:id profile) :id file-id})))
+        (th/db-update! :file {:deleted-at (ct/in-future {:days 7})} {:id file-id}))
+      (t/is (= mark (get-deletion-date :file-data same-fragment))))
     (let [deadline (get-deletion-date :file {:id file-id})
           later    (ct/plus deadline (ct/duration {:days 1}))]
       (th/db-insert! :storage-object {:id blob :size 10 :backend "test" :deleted-at deadline})
@@ -3383,20 +3407,19 @@
       (th/db-insert! :storage-object {:id hidden-blob :size 10 :backend "test" :deleted-at later})
       (th/db-insert! :storage-object {:id fragment-blob :size 10 :backend "test" :deleted-at later})
       (th/db-insert! :file-change (assoc same :kind 1 :label "Same" :deleted-at deadline))
-      (th/db-insert! :file-data (assoc same :type "snapshot" :deleted-at deadline :storage-object-id blob))
+      (th/db-insert! :file-data (assoc same :type "snapshot" :storage-object-id blob))
       (th/db-insert! :file-change (assoc distinct :kind 1 :revn 1 :label "Distinct" :deleted-at later))
       (th/db-insert! :file-data (assoc distinct :type "snapshot" :deleted-at later :storage-object-id other))
       (th/db-insert! :file-change (assoc revision :kind 2 :deleted-at deadline))
-      (th/db-insert! :file-data (assoc revision :type "revision" :deleted-at deadline))
+      (th/db-insert! :file-data (assoc revision :type "revision"))
       (th/db-insert! :file-change (assoc old-revision :kind 2 :revn 4 :deleted-at later))
       (th/db-insert! :file-data (assoc old-revision :type "revision" :deleted-at later))
       (th/db-insert! :file-change (assoc hidden :kind 1 :revn 2 :label "Hidden" :deleted-at later))
-      (th/db-insert! :file-data (assoc hidden :type "snapshot" :deleted-at deadline
-                                       :storage-object-id hidden-blob))
+      (th/db-insert! :file-data (assoc hidden :type "snapshot" :storage-object-id hidden-blob))
       ;; A fragment can share an ID with unrelated, still-marked metadata.
       (th/db-insert! :file-change (assoc fragment :kind 1 :revn 3 :label "Other" :deleted-at later))
       (th/db-insert! :file-data (assoc fragment :type "fragment" :storage-object-id fragment-blob))
-      (th/db-insert! :file-data (assoc same-fragment :type "fragment" :deleted-at deadline))
+      (th/db-update! :file-data {:deleted-at deadline} same-fragment)
       (th/db-insert! :file-data (assoc distinct-fragment :type "fragment" :deleted-at later))
       (th/db-insert! :file-thumbnail {:file-id file-id :revn 1 :media-id blob :deleted-at deadline})
       (th/db-insert! :file-thumbnail {:file-id file-id :revn 2 :media-id other :deleted-at later})
@@ -3413,7 +3436,7 @@
         (t/is (nil? (get-deletion-date :file-data same)))
         (t/is (nil? (get-deletion-date :file-change revision)))
         (t/is (nil? (get-deletion-date :file-data revision)))
-        (t/is (nil? (get-deletion-date :file-data same-fragment)))
+        (t/is (= deadline (get-deletion-date :file-data same-fragment)))
         (t/is (nil? (get-deletion-date :file-data hidden)))
         (t/is (nil? (get-deletion-date :file-media-object {:id (:id media)})))
         (t/is (nil? (get-deletion-date :file-thumbnail {:file-id file-id :revn 1})))
@@ -3436,6 +3459,24 @@
 
 (t/deftest restore-legacy-file-clears-only-matching-descendant-marks
   (check-restore-file-descendant-marks false))
+
+(t/deftest trash-restore-does-not-revive-a-pending-storage-upload
+  (let [profile (th/create-profile* 1)
+        file-id (:id (th/create-file* 1 {:profile-id (:id profile)
+                                         :project-id (:default-project-id profile)}))
+        object  (uuid/next)
+        mark    (ct/truncate (ct/now) :millisecond)]
+    (t/is (th/success? (th/command! {::th/type :delete-file
+                                     ::rpc/profile-id (:id profile)
+                                     :id file-id})))
+    (let [deadline (get-deletion-date :file {:id file-id})]
+      (th/db-insert! :storage-object {:id object :size 10 :backend "test"
+                                      :status "pending" :deleted-at mark})
+      (th/db-insert! :file-thumbnail {:file-id file-id :revn 1 :media-id object
+                                      :deleted-at deadline})
+      (t/is (= #{file-id} (run-trash-command :restore-deleted-team-files profile #{file-id})))
+      (t/is (some? (th/db-get :file-thumbnail {:file-id file-id :revn 1})))
+      (t/is (= mark (get-deletion-date :storage-object {:id object}))))))
 
 (t/deftest restore-root-only-project-preserves-unselected-files
   (let [profile  (th/create-profile* 1 {:is-active true})
@@ -3466,7 +3507,7 @@
       (t/is (= deadline (get-deletion-date :file-change version)))
       (t/is (= deadline (get-deletion-date :file-data version)))
       (t/is (nil? (get-deletion-date :file-change active)))
-      (t/is (nil? (get-deletion-date :file-data active)))
+      (t/is (= deadline (get-deletion-date :file-data active)))
       (t/is (= later (get-deletion-date :file {:id distinct})))
       (t/is (= deadline (get-deletion-date :file-change blocked)))
       (t/is (= deadline (get-deletion-date :file-data blocked))))))
@@ -3486,7 +3527,7 @@
       (th/db-insert! :file-data (assoc distinct :type "snapshot" :deleted-at later))
       (t/is (= #{file-id} (run-trash-command :restore-deleted-team-files profile #{file-id})))
       (t/is (nil? (get-deletion-date :file-change same)))
-      (t/is (nil? (get-deletion-date :file-data same)))
+      (t/is (= deadline (get-deletion-date :file-data same)))
       (t/is (= later (get-deletion-date :file-change distinct)))
       (t/is (= later (get-deletion-date :file-data distinct))))))
 
@@ -3653,6 +3694,562 @@
         (th/run-pending-jobs)
         (t/is (= deadline (get-deletion-date :file {:id file-id})))
         (t/is (nil? (get-deletion-date :file-data {:file-id file-id :id file-id})))))))
+
+(defn- create-trash-project
+  [profile]
+  (th/create-project* 1 {:profile-id (:id profile)
+                         :team-id (:default-team-id profile)}))
+
+(defn- delete-trash-fixture
+  [profile type id]
+  (let [out (th/command! {::th/type type
+                          ::rpc/profile-id (:id profile)
+                          :id id})]
+    (t/is (nil? (:error out)))))
+
+(defn- get-trash-fixture-content
+  [file-id]
+  (db/tx-run! th/*system*
+              (fn [cfg]
+                (:data (bfc/get-file cfg file-id :migrate? false :realize? true
+                                     :include-deleted? true)))))
+
+(t/deftest trash-restore-omits-a-file-whose-main-was-purged
+  (binding [ct/*clock* (ct/fixed-clock (th/get-db-time))]
+    (let [profile   (th/create-profile* 1)
+          project   (create-trash-project profile)
+          doomed    (th/create-file* 1 {:profile-id (:id profile) :project-id (:id project)})
+          healthy   (th/create-file* 2 {:profile-id (:id profile)
+                                        :project-id (:default-project-id profile)})
+          doomed-id (:id doomed)
+          live-id   (:id healthy)
+          opts      {::db/remove-deleted false}
+          data      (get-trash-fixture-content live-id)]
+      (t/is (map? (get-trash-fixture-content doomed-id)))
+      (delete-trash-fixture profile :delete-project (:id project))
+      (delete-trash-fixture profile :delete-file live-id)
+      ;; The legacy collector could leave a file without its main payload.
+      (th/db-force-delete :file-data {:file-id doomed-id :id doomed-id})
+      (t/is (= #{live-id}
+               (run-trash-command :restore-deleted-team-files profile #{doomed-id live-id})))
+      (t/is (some? (th/db-get :file {:id doomed-id} opts)))
+      (t/is (some? (:deleted-at (th/db-get :project {:id (:id project)} opts))))
+      (t/is (= data (get-trash-fixture-content live-id))))))
+
+(defn- prepare-mixed-trash
+  []
+  (let [profile (th/create-profile* 1)
+        project (create-trash-project profile)
+        healthy (uuid/parse "00000000-0000-0000-0000-000000000001")
+        damaged (uuid/parse "00000000-0000-0000-0000-000000000002")
+        _       (th/create-file* 1 {:id healthy :profile-id (:id profile)
+                                    :project-id (:default-project-id profile)})
+        _       (th/create-file* 2 {:id damaged :profile-id (:id profile)
+                                    :project-id (:id project)})
+        main    (bfc/get-file th/*system* damaged :migrate? false)
+        frag-id (first (fdata/get-used-pointer-ids (:data main)))
+        storage (::sto/storage th/*system*)
+        media   (sto/put-object! storage {::sto/content (sto/content "restore fixture media")
+                                          :content-type "text/plain"
+                                          :bucket "file-media-object"})
+        _       (th/create-file-media-object* {:file-id damaged :media-id (:id media)})
+        content (get-trash-fixture-content healthy)]
+    (t/is (uuid? frag-id))
+    (t/is (map? (get-trash-fixture-content damaged)))
+    (delete-trash-fixture profile :delete-file healthy)
+    (delete-trash-fixture profile :delete-project (:id project))
+    ;; Keep legacy media marks to check rollback. The upgrade cleared the
+    ;; inherited file_data marks before either file entered the new restore path.
+    (let [deadline (get-deletion-date :project {:id (:id project)})]
+      (th/db-update! :file {:deleted-at deadline} {:id damaged})
+      (th/db-update! :file-media-object {:deleted-at deadline} {:file-id damaged}))
+    (th/db-update! :storage-object {:deleted-at (ct/now)} {:id (:id media)})
+    {:profile profile :project (:id project) :healthy healthy :damaged damaged
+     :fragment frag-id :media (:id media) :content content}))
+
+(defn- get-trash-marks
+  [{:keys [damaged project media]}]
+  (let [opts {::db/remove-deleted false}]
+    {:file (select-keys (th/db-get :file {:id damaged} opts)
+                        [:deleted-at])
+     :project (:deleted-at (th/db-get :project {:id project} opts))
+     :data (into {} (map (juxt :id :deleted-at)) (th/db-query :file-data {:file-id damaged}))
+     :media (mapv :deleted-at (th/db-query :file-media-object {:file-id damaged}))
+     :storage (:deleted-at (th/db-get :storage-object {:id media} opts))}))
+
+(defn- submit-mixed-trash-restore
+  [{:keys [profile healthy damaged]}]
+  (let [out (th/command! {::th/type :restore-deleted-team-files
+                          ::rpc/profile-id (:id profile)
+                          :team-id (:default-team-id profile)
+                          :ids #{healthy damaged}})]
+    (t/is (nil? (:error out)))
+    (:result out)))
+
+(defn- assert-only-healthy-restored
+  [{:keys [healthy damaged fragment content] :as fixture}]
+  (let [before (get-trash-marks fixture)]
+    (t/is (some? (get-in before [:file :deleted-at])))
+    (t/is (some? (:project before)))
+    (t/is (contains? (:data before) damaged))
+    (t/is (contains? (:data before) fragment))
+    (t/is (every? some? (:media before)))
+    (t/is (some? (:storage before)))
+    (let [response (submit-mixed-trash-restore fixture)]
+      (th/run-pending-restore)
+      (t/is (= [:end #{healthy}] (last (th/consume-sse response)))))
+    (t/is (= before (get-trash-marks fixture)))
+    (t/is (some? (th/db-get :file {:id healthy})))
+    (t/is (= content (get-trash-fixture-content healthy)))))
+
+(defn- truncate-trash-payload
+  [file-id id length-fn]
+  (let [where {:file-id file-id :id id}
+        data  (:data (th/db-get :file-data where {::db/remove-deleted false}))]
+    (th/db-update! :file-data {:data (Arrays/copyOf ^bytes data (int (length-fn (alength ^bytes data))))}
+                   where)))
+
+(t/deftest trash-restore-omits-a-file-with-a-truncated-main-header
+  (let [{:keys [damaged] :as fixture} (prepare-mixed-trash)]
+    (truncate-trash-payload damaged damaged (constantly 3))
+    (assert-only-healthy-restored fixture)))
+
+(defn- assert-truncated-fragment-is-omitted
+  [version]
+  (let [{:keys [damaged fragment] :as fixture} (prepare-mixed-trash)
+        where {:file-id damaged :id fragment}
+        data  (:data (th/db-get :file-data where {::db/remove-deleted false}))]
+    (th/db-update! :file-data {:data (blob/encode (blob/decode data) {:version version})} where)
+    (truncate-trash-payload damaged fragment #(quot % 2))
+    (assert-only-healthy-restored fixture)))
+
+(t/deftest trash-restore-omits-a-file-with-a-truncated-zstd-fragment
+  (assert-truncated-fragment-is-omitted 4))
+
+(t/deftest trash-restore-omits-a-file-with-a-truncated-lz4-fragment
+  (assert-truncated-fragment-is-omitted 5))
+
+(defn- with-s3-trash-read-failure
+  [{:keys [damaged]} failure check]
+  (let [where   {:file-id damaged :id damaged}
+        data    (:data (th/db-get :file-data where {::db/remove-deleted false}))
+        storage (::sto/storage th/*system*)
+        object  (sto/put-object! storage {::sto/content (sto/content data)
+                                          :bucket "file-data"
+                                          :file-id damaged
+                                          :id damaged
+                                          :content-type "application/octet-stream"})
+        id      (:id object)
+        mark    (:deleted-at (th/db-update! :storage-object {:backend "s3" :deleted-at (ct/now)}
+                                            {:id id} {::db/return-keys true}))
+        resolve sti/resolve-backend
+        reads   (atom 0)
+        client  (reify S3AsyncClient
+                  (^CompletableFuture getObject [_ ^GetObjectRequest _ ^AsyncResponseTransformer _]
+                    (swap! reads inc)
+                    (CompletableFuture/failedFuture failure)))]
+    (t/is (some? mark))
+    (th/db-update! :file-data {:backend "storage" :storage-object-id id :data nil} where)
+    (with-redefs [sti/resolve-backend (fn [storage backend]
+                                        (if (= :s3 backend)
+                                          {::sto/type :s3
+                                           ::s3/client client
+                                           ::s3/presigner (reify S3Presigner)
+                                           ::s3/bucket "restore-test"}
+                                          (resolve storage backend)))]
+      (check))
+    (t/is (= 1 @reads))
+    (t/is (= mark (:deleted-at (th/db-get :storage-object {:id id} {::db/remove-deleted false}))))))
+
+(t/deftest trash-restore-omits-a-file-whose-s3-key-is-missing
+  (let [fixture (prepare-mixed-trash)]
+    (with-s3-trash-read-failure fixture (-> (NoSuchKeyException/builder) (.statusCode 404) (.build))
+      #(assert-only-healthy-restored fixture))))
+
+(defn- assert-trash-restore-aborts
+  [{:keys [healthy] :as fixture} expected]
+  (let [before         (get-trash-marks fixture)
+        opts           {::db/remove-deleted false}
+        get-file-marks #(select-keys (th/db-get :file {:id healthy} opts)
+                                     [:deleted-at])
+        marks          (get-file-marks)
+        _              (submit-mixed-trash-restore fixture)
+        {:keys [id]}   (th/db-get :job {:name "restore-deleted-team-files" :status "new"})
+        attempt        (th/claim-job th/*system* id)
+        failure        (try
+                         (ex/try! (th/run-claimed-handler th/*system* id (:params attempt)))
+                         (finally
+                           (jobs/cleanup-throttle id (:attempt-token attempt))))]
+    (t/is (uuid? (:attempt-token attempt)))
+    (t/is (instance? Throwable failure))
+    (if (keyword? expected)
+      (t/is (= expected (:code (ex-data failure))))
+      (t/is (ex/instance? expected failure)))
+    (t/is (= before (get-trash-marks fixture)))
+    (t/is (some? (:deleted-at marks)))
+    (t/is (= marks (get-file-marks)))))
+
+(t/deftest trash-restore-aborts-on-s3-timeout
+  (let [fixture (prepare-mixed-trash)]
+    (with-s3-trash-read-failure fixture (SocketTimeoutException. "S3 read timed out")
+      #(assert-trash-restore-aborts fixture SocketTimeoutException))))
+
+(t/deftest trash-restore-aborts-on-s3-interruption
+  (let [fixture (prepare-mixed-trash)]
+    (with-s3-trash-read-failure fixture (InterruptedException. "S3 read interrupted")
+      #(assert-trash-restore-aborts fixture InterruptedException))))
+
+(t/deftest trash-restore-aborts-on-an-unclassified-s3-404
+  (let [fixture (prepare-mixed-trash)]
+    (with-s3-trash-read-failure fixture (-> (S3Exception/builder) (.statusCode 404) (.build))
+      #(assert-trash-restore-aborts fixture S3Exception))))
+
+(t/deftest trash-restore-aborts-on-an-unsupported-blob-version
+  (let [{:keys [damaged] :as fixture} (prepare-mixed-trash)]
+    (th/db-update! :file-data {:data (byte-array [0 127 0 0 0 0])} {:file-id damaged :id damaged})
+    (assert-trash-restore-aborts fixture :unsupported-blob-version)))
+
+(t/deftest trash-restore-aborts-on-a-retired-blob-version
+  (let [{:keys [damaged] :as fixture} (prepare-mixed-trash)]
+    (th/db-update! :file-data {:data (fixtures/retired-blob 3)} {:file-id damaged :id damaged})
+    (assert-trash-restore-aborts fixture :unsupported-blob-version)))
+
+(t/deftest trash-restore-aborts-on-extra-bytes-after-a-complete-zstd-frame
+  (let [{:keys [damaged] :as fixture} (prepare-mixed-trash)
+        where {:file-id damaged :id damaged}
+        data  (:data (th/db-get :file-data where {::db/remove-deleted false}))
+        frame (blob/encode (blob/decode data) {:version 4})]
+    (th/db-update! :file-data {:data (Arrays/copyOf ^bytes frame (inc (alength ^bytes frame)))} where)
+    (assert-trash-restore-aborts fixture ZstdException)))
+
+(t/deftest trash-restore-keeps-storage-data-when-it-wins-before-purge
+  (let [profile  (th/create-profile* 1)
+        file     (th/create-file* 1 {:profile-id (:id profile)
+                                     :project-id (:default-project-id profile)})
+        file-id  (:id file)
+        data     (get-trash-fixture-content file-id)
+        deadline (ct/truncate (th/get-db-time) :millisecond)]
+    (t/is (pos? (:offloaded (th/run-task! :offload-file-data {:file-id file-id}))))
+    (let [rows (th/db-query :file-data {:file-id file-id})]
+      (t/is (seq rows))
+      (t/is (every? #(= "storage" (:backend %)) rows))
+      (th/db-update! :file {:deleted-at deadline} {:id file-id})
+      ;; Storage rows can still be linked from trashed data when marked.
+      ;; Restore must reactivate them before reading through the usual loader.
+      (doseq [row rows]
+        (th/db-update! :storage-object {:deleted-at deadline} {:id (:storage-object-id row)}))
+      (binding [ct/*clock* (ct/fixed-clock (ct/minus deadline "1s"))]
+        (t/is (= #{file-id} (run-trash-command :restore-deleted-team-files profile #{file-id}))))
+      (binding [ct/*clock* (ct/fixed-clock deadline)]
+        (t/is (= {:deleted false} (:result (th/run-file-purge file-id)))))
+      (t/is (some? (th/db-get :file {:id file-id})))
+      (t/is (= data (get-trash-fixture-content file-id)))
+      (t/is (every? #(some? (sto/get-object (::sto/storage th/*system*) (:storage-object-id %))) rows)))))
+
+(t/deftest interrupted-purge-rolls-back-and-expired-file-stays-unrestorable
+  (binding [ct/*clock* (ct/fixed-clock (th/get-db-time))]
+    (let [profile (th/create-profile* 1)
+          file    (th/create-file* 1 {:profile-id (:id profile)
+                                      :project-id (:default-project-id profile)})
+          file-id (:id file)
+          data    (get-trash-fixture-content file-id)
+          media   (sto/put-object! (::sto/storage th/*system*)
+                                   {::sto/content (sto/content "file media")
+                                    :content-type "text/plain"
+                                    :bucket "file-media-object"})
+          link    (th/create-file-media-object* {:file-id file-id :media-id (:id media)})
+          opts    {::db/remove-deleted false}
+          delete-descendants purge-data/delete-descendants]
+      (delete-trash-fixture profile :delete-file file-id)
+      (t/is (= #{file-id} (run-trash-command :permanently-delete-team-files profile #{file-id})))
+      (with-redefs [purge-data/delete-descendants (fn [& args]
+                                                    (apply delete-descendants args)
+                                                    (throw (ex-info "Interrupted purge" {})))]
+        (let [out (th/run-file-purge file-id)]
+          (t/is (= "retry" (:status out)))
+          (t/is (some? (:error out)))))
+      (t/is (some? (th/db-get :file-media-object {:id (:id link)} opts)))
+      (t/is (= data (get-trash-fixture-content file-id)))
+      (check-restore-expired profile #{file-id})
+      (t/is (= {:deleted true} (:result (th/run-file-purge file-id))))
+      (t/is (nil? (th/db-get :file {:id file-id} opts)))
+      (t/is (nil? (th/db-get :file-media-object {:id (:id link)} opts))))))
+
+(t/deftest trash-restore-rejects-a-file-with-a-purged-main-fragment
+  (let [profile (th/create-profile* 1)
+        file    (th/create-file* 1 {:profile-id (:id profile)
+                                    :project-id (:default-project-id profile)})
+        file-id (:id file)
+        live    (bfc/get-file th/*system* file-id :migrate? false)
+        id      (first (fdata/get-used-pointer-ids (:data live)))]
+    (t/is (uuid? id))
+    (delete-trash-fixture profile :delete-file file-id)
+    (th/run-pending-jobs)
+    ;; Reproduce missing data left by the legacy purge.
+    (th/db-update! :file-data {:deleted-at (get-deletion-date :file {:id file-id})}
+                   {:file-id file-id :id file-id})
+    (th/db-force-delete :file-data {:file-id file-id :id id})
+    (t/is (= #{} (run-trash-command :restore-deleted-team-files profile #{file-id})))
+    (t/is (nil? (th/db-get :file {:id file-id})))
+    (t/is (some? (:deleted-at (th/db-get :file-data {:file-id file-id :id file-id}
+                                         {::db/remove-deleted false}))))))
+
+(t/deftest trash-restore-uses-the-project-deadline-before-its-cascade
+  (let [profile (th/create-profile* 1)
+        project (create-trash-project profile)
+        file    (th/create-file* 1 {:profile-id (:id profile) :project-id (:id project)})]
+    (delete-trash-fixture profile :delete-project (:id project))
+    (t/is (nil? (:deleted-at (th/db-get :file {:id (:id file)}))))
+    (t/is (= #{(:id file)} (run-trash-command :restore-deleted-team-files profile #{(:id file)})))
+    (t/is (some? (th/db-get :project {:id (:id project)})))))
+
+(t/deftest trash-restore-retries-instead-of-waiting-for-a-locked-file
+  (let [profile (th/create-profile* 1)
+        project (create-trash-project profile)
+        file    (th/create-file* 1 {:profile-id (:id profile) :project-id (:id project)})
+        file-id (:id file)
+        _       (delete-trash-fixture profile :delete-project (:id project))
+        result  (db/tx-run! th/*system*
+                            (fn [cfg]
+                              (bfc/get-file cfg file-id
+                                            :load-data? false
+                                            :load-migrations? false
+                                            :lock-for-update? true)
+                              (let [out     (th/command! {::th/type :restore-deleted-team-files
+                                                          ::rpc/profile-id (:id profile)
+                                                          :team-id (:default-team-id profile)
+                                                          :ids #{file-id}})
+                                    job     (first (th/db-query :job {:name "restore-deleted-team-files"
+                                                                      :status "new"}))
+                                    attempt (future (th/execute-job th/*system* job))
+                                    outcome (deref attempt 10000 ::timeout)]
+                                (t/is (th/success? out))
+                                (t/is (= "retry" (:status outcome)))
+                                (t/is (= 1 (:retry-num outcome)))
+                                (t/is (some? (:error outcome)))
+                                (th/db-exec! ["UPDATE job SET scheduled_at = clock_timestamp() WHERE id = ?"
+                                              (:id job)])
+                                (:result out))))]
+    (th/run-pending-restore)
+    (t/is (= [:end #{file-id}] (last (th/consume-sse result))))
+    (t/is (some? (th/db-get :project {:id (:id project)})))))
+
+(t/deftest one-expired-file-rejects-a-mixed-trash-restore
+  (let [{:keys [profile healthy damaged project] :as fixture} (prepare-mixed-trash)]
+    (th/db-update! :project {:deleted-at (ct/in-past "1h")} {:id project})
+    (let [before (get-trash-marks fixture)
+          healthy-deadline (get-deletion-date :file {:id healthy})]
+      (check-restore-expired profile #{healthy damaged})
+      (t/is (= before (get-trash-marks fixture)))
+      (t/is (= healthy-deadline (get-deletion-date :file {:id healthy}))))))
+
+(t/deftest trash-restore-does-not-extend-an-expired-file-deadline
+  (binding [ct/*clock* (ct/fixed-clock (ct/minus (ct/minus (th/get-db-time) (cf/get-deletion-delay)) {:days 1}))]
+    (let [profile (th/create-profile* 1)
+          project (create-trash-project profile)
+          file    (th/create-file* 1 {:profile-id (:id profile) :project-id (:id project)})
+          opts    {::db/remove-deleted false}]
+      (delete-trash-fixture profile :delete-file (:id file))
+      (let [deadline (:deleted-at (th/db-get :file {:id (:id file)} opts))]
+        (binding [ct/*clock* (ct/fixed-clock (ct/in-future {:hours 1}))]
+          (delete-trash-fixture profile :delete-project (:id project)))
+        (binding [ct/*clock* (ct/fixed-clock (ct/plus deadline (ct/duration {:minutes 1})))]
+          (t/is (= #{} (run-trash-command :restore-deleted-team-files profile #{(:id file)})))
+          (t/is (= deadline (get-deletion-date :file {:id (:id file)})))
+          (t/is (nil? (get-deletion-date :project {:id (:id project)}))))))))
+
+(t/deftest trash-restore-refuses-an-immediate-delete-before-its-job
+  (binding [ct/*clock* (ct/fixed-clock (ct/inst "2026-12-03T15:00:00Z"))]
+    (let [profile (th/create-profile* 1)
+          file    (th/create-file* 1 {:profile-id (:id profile)
+                                      :project-id (:default-project-id profile)})
+          file-id (:id file)
+          opts    {::db/remove-deleted false}]
+      (delete-trash-fixture profile :delete-file file-id)
+      (t/is (= #{file-id} (run-trash-command :permanently-delete-team-files profile #{file-id})))
+      (t/is (= (ct/now) (:deleted-at (th/db-get :file {:id file-id} opts))))
+      (t/is (map? (get-trash-fixture-content file-id)))
+      (check-restore-expired profile #{file-id})
+      (t/is (= (ct/now) (:deleted-at (th/db-get :file {:id file-id} opts)))))))
+
+(t/deftest future-project-purge-does-not-change-an-immediate-file-delete
+  (binding [ct/*clock* (ct/fixed-clock (th/get-db-time))]
+    (let [profile (th/create-profile* 1)
+          project (create-trash-project profile)
+          file    (th/create-file* 1 {:profile-id (:id profile) :project-id (:id project)})
+          file-id (:id file)
+          opts    {::db/remove-deleted false}]
+      (delete-trash-fixture profile :delete-project (:id project))
+      (t/is (= #{file-id} (run-trash-command :permanently-delete-team-files profile #{file-id})))
+      (t/is (= {:deleted false}
+               (:result (th/run-file-purge file-id {:type :project :id (:id project)}))))
+      (t/is (map? (get-trash-fixture-content file-id)))
+      (t/is (= (ct/now) (:deleted-at (th/db-get :file {:id file-id} opts))))
+      ;; Selecting this independently marked file can reopen its project, but
+      ;; it cannot reopen the file itself.
+      (t/is (= #{} (run-trash-command :restore-deleted-team-files profile #{file-id})))
+      (t/is (= (ct/now) (:deleted-at (th/db-get :file {:id file-id} opts)))))))
+
+(t/deftest file-purge-waits-for-the-current-deadline
+  (binding [ct/*clock* (ct/fixed-clock (th/get-db-time))]
+    (let [profile (th/create-profile* 1)
+          file    (th/create-file* 1 {:profile-id (:id profile)
+                                      :project-id (:default-project-id profile)})
+          file-id (:id file)
+          data    (get-trash-fixture-content file-id)]
+      (delete-trash-fixture profile :delete-file file-id)
+      (t/is (= {:deleted false} (:result (th/run-file-purge file-id))))
+      (t/is (some? (th/db-get :file {:id file-id} {::db/remove-deleted false})))
+      (t/is (= data (get-trash-fixture-content file-id)))
+      (t/is (= #{file-id} (run-trash-command :permanently-delete-team-files profile #{file-id})))
+      (t/is (= {:deleted true} (:result (th/run-file-purge file-id))))
+      (t/is (nil? (th/db-get :file {:id file-id} {::db/remove-deleted false}))))))
+
+(t/deftest trash-restore-accepts-legacy-main-data
+  (let [profile (th/create-profile* 1)
+        file    (th/create-file* 1 {:profile-id (:id profile)
+                                    :project-id (:default-project-id profile)})
+        file-id (:id file)
+        data    (get-trash-fixture-content file-id)]
+    (th/db-update! :file {:data (blob/encode data)} {:id file-id})
+    (th/db-force-delete :file-data {:file-id file-id :id file-id})
+    (delete-trash-fixture profile :delete-file file-id)
+    (t/is (= #{file-id} (run-trash-command :restore-deleted-team-files profile #{file-id})))
+    (t/is (= data (get-trash-fixture-content file-id)))))
+
+(defn- assert-trash-restore-omits-invalid-pointers
+  [metadata-fn]
+  (let [{:keys [damaged] :as fixture} (prepare-mixed-trash)
+        main    (:data (bfc/get-file th/*system* damaged :migrate? false :include-deleted? true))
+        invalid (fdata/process-pointers main
+                                        #(pmap/->PointerMap (pmap/get-id %) (metadata-fn (meta %))
+                                                            {} false false))]
+    (th/db-update! :file-data {:data (blob/encode invalid)} {:file-id damaged :id damaged})
+    (assert-only-healthy-restored fixture)))
+
+(t/deftest trash-restore-omits-pointers-without-file-id
+  (assert-trash-restore-omits-invalid-pointers #(dissoc % :file-id)))
+
+(t/deftest trash-restore-omits-pointers-without-fragment-kind
+  (assert-trash-restore-omits-invalid-pointers #(dissoc % :kind)))
+
+(t/deftest trash-restore-omits-a-file-with-the-wrong-canonical-row-type
+  (let [{:keys [damaged] :as fixture} (prepare-mixed-trash)]
+    (th/db-update! :file-data {:type "snapshot"} {:file-id damaged :id damaged})
+    (assert-only-healthy-restored fixture)))
+
+(t/deftest trash-restore-omits-a-file-with-an-independently-marked-main
+  (let [{:keys [damaged] :as fixture} (prepare-mixed-trash)]
+    (th/db-update! :file-data {:deleted-at (ct/in-future "72h")} {:file-id damaged :id damaged})
+    (assert-only-healthy-restored fixture)))
+
+(t/deftest trash-restore-does-not-fall-back-when-the-canonical-row-has-no-backend
+  (let [{:keys [damaged content] :as fixture} (prepare-mixed-trash)]
+    (th/db-update! :file {:data (blob/encode content)} {:id damaged})
+    (th/db-update! :file-data {:backend nil} {:file-id damaged :id damaged})
+    (assert-only-healthy-restored fixture)))
+
+(t/deftest trash-restore-omits-a-pointer-for-another-page
+  (assert-trash-restore-omits-invalid-pointers #(assoc % :page-id (uuid/next))))
+
+(t/deftest trash-restore-omits-a-fragment-with-conflicting-row-identity
+  (let [{:keys [damaged fragment] :as fixture} (prepare-mixed-trash)]
+    (th/db-update! :file-data {:metadata (db/json {:kind :page :page-id (uuid/next)})}
+                   {:file-id damaged :id fragment})
+    (assert-only-healthy-restored fixture)))
+
+(t/deftest trash-restore-renews-its-lease-between-files
+  (let [{:keys [healthy damaged] :as fixture} (prepare-mixed-trash)
+        response  (submit-mixed-trash-restore fixture)
+        {:keys [id tenant] :as job} (th/db-get :job {:name "restore-deleted-team-files"})
+        now       (atom (ct/now))
+        restore   @#'files/restore-recoverable-file
+        decode    fdata/decode-file-data
+        shortened (atom nil)
+        renewed   (atom [])]
+    (with-redefs-fn
+      {#'ct/now #(deref now)
+       #'cf/get-jobs-lease (constantly (ct/duration "5m"))
+       #'files/restore-recoverable-file
+       (fn [cfg entry]
+         ;; Advance the throttle clock only; PostgreSQL owns lease validity.
+         (swap! now ct/plus (ct/duration "2s"))
+         (reset! shortened
+                 (:lease-until
+                  (th/db-exec-one! ["UPDATE job SET lease_until = clock_timestamp() + interval '2 minutes'
+                                    WHERE id = ? AND attempt_token = ? AND status = 'running'
+                                    RETURNING lease_until" id jobs/*attempt-token*])))
+         (restore cfg entry))
+       #'fdata/decode-file-data
+       (fn [cfg row]
+         (when (contains? #{healthy damaged} (:id row))
+           (jobs/reconcile-expired th/*system* tenant)
+           (let [{:keys [status lease-until attempt-token]} (th/db-get :job {:id id})]
+             (t/is (= "running" status))
+             (t/is (= jobs/*attempt-token* attempt-token))
+             (t/is (and @shortened lease-until (ct/is-after? lease-until @shortened)))
+             (swap! renewed conj (:id row))))
+         (decode cfg row))}
+      (fn []
+        (let [out (th/execute-job th/*system* job)]
+          (t/is (= "completed" (:status out)))
+          (t/is (= 1 (:attempt-no out)))
+          (t/is (zero? (:retry-num out))))))
+    (t/is (= [healthy damaged] @renewed))
+    (t/is (= [:end #{healthy damaged}] (last (th/consume-sse response))))))
+
+(t/deftest trash-restore-stops-reading-on-expiry-and-replays-the-same-job
+  (let [{:keys [healthy damaged] :as fixture} (prepare-mixed-trash)
+        before   (get-trash-marks fixture)
+        response (submit-mixed-trash-restore fixture)
+        {:keys [id tenant] :as job} (th/db-get :job {:name "restore-deleted-team-files"})
+        now      (atom (ct/now))
+        decode   fdata/decode-file-data
+        token    (atom nil)
+        reads    (atom 0)]
+    (with-redefs [ct/now #(deref now)
+                  fdata/decode-file-data
+                  (fn [cfg row]
+                    (swap! reads inc)
+                    (let [result (decode cfg row)]
+                      (when (contains? #{healthy damaged} (:id row))
+                        (reset! token jobs/*attempt-token*)
+                        (th/expire-job-attempt id)
+                        (swap! now ct/plus (ct/duration "2s")))
+                      result))]
+      (t/is (= "interrupted" (:status (th/execute-job th/*system* job)))))
+    (t/is (uuid? @token))
+    (t/is (= 1 @reads))
+    (t/is (= "running" (:status (jobs/get-job th/*system* id))))
+    (t/is (= before (get-trash-marks fixture)))
+    (t/is (nil? (th/db-get :file {:id healthy})))
+
+    (jobs/reconcile-expired th/*system* tenant)
+    (let [{:keys [status attempt-no retry-num replay-safe attempt-token lease-until]}
+          (th/db-get :job {:id id})]
+      (t/is replay-safe)
+      (t/is (= "retry" status))
+      (t/is (= 1 attempt-no))
+      (t/is (zero? retry-num))
+      (t/is (nil? attempt-token))
+      (t/is (nil? lease-until)))
+    (th/db-exec! ["UPDATE job SET scheduled_at = clock_timestamp() WHERE id = ?" id])
+    (let [tokens (atom [])
+          out    (with-redefs [fdata/decode-file-data
+                               (fn [cfg row]
+                                 (when (contains? #{healthy damaged} (:id row))
+                                   (swap! tokens conj jobs/*attempt-token*))
+                                 (decode cfg row))]
+                   (th/execute-job th/*system* job))]
+      (t/is (= id (:id out)))
+      (t/is (= "completed" (:status out)))
+      (t/is (= 2 (:attempt-no out)))
+      (t/is (zero? (:retry-num out)))
+      (t/is (= 2 (count @tokens)))
+      (t/is (every? uuid? @tokens))
+      (t/is (= 1 (count (set @tokens))))
+      (t/is (not= @token (first @tokens))))
+    (t/is (= [:end #{healthy damaged}] (last (th/consume-sse response))))))
 
 (t/deftest get-file-stats-empty-file
   (let [profile (th/create-profile* 1 {:is-active true})
@@ -4161,7 +4758,9 @@
             err (:error out)]
         (t/is (th/ex-info? err))
         (t/is (= :not-found (:type (ex-data err))))
-        (t/is (= :object-not-found (:code (ex-data err))))))))
+        (t/is (= :object-not-found (:code (ex-data err))))
+        (t/is (= {:file-id (:id file) :id (:id fragment) :type "fragment"}
+                 (:params (ex-data err))))))))
 
 (t/deftest get-file-fragment-returns-only-public-fields
   (let [profile  (th/create-profile* 1 {:is-active true})
@@ -4190,8 +4789,8 @@
                               :file-id (:id file)
                               :fragment-id (:id fragment)})]
         (t/is (nil? (:error out)))
-        (t/is (contains? (:result out) :data))
-        (t/is (not (contains? (:result out) :storage-object-id)))))))
+        (t/is (= #{:id :file-id :created-at :data}
+                 (set (keys (:result out)))))))))
 
 (defn- create-linked-library
   []
@@ -4599,9 +5198,8 @@
         props      (get-in (meta result) [:app.loggers.audit/replace-props])
         change-id  (:file-change-id props)
         rows       (th/db-query :file-change {:file-id (:id file)})
-        ;; The save writes two change rows: the change itself (no
-        ;; label) and the snapshot of the previous state (with one).
-        changes    (remove :label rows)]
+        ;; The save writes a revision and a snapshot of the previous state.
+        changes    (filter #(= fchanges/revision-kind (:kind %)) rows)]
     ;; The event points at the change row of this save.
     (t/is (= 1 (count changes)))
     (t/is (= (:id (first changes)) change-id))
@@ -4691,7 +5289,9 @@
                                  :file-id (:id file)
                                  :revn 0
                                  :changes [(th/add-rect-change page-id (uuid/random))]))]
-    (t/is (some #(= (str bfc/sql:get-file " FOR UPDATE of f") %) sqls))
+    (t/is (= [(str bfc/sql:get-minimal-file " FOR UPDATE of f")
+              bfc/sql:get-file]
+             sqls))
     (t/is (not-any? #(str/includes? % "FOR SHARE") sqls))))
 
 (t/deftest get-team-shared-files-does-not-return-the-applied-migrations

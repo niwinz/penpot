@@ -34,8 +34,8 @@ SELECT p.*,
        END AS data_class,
        CASE
          WHEN NOT p.change_row_present THEN 'absent'
-         WHEN p.change_kind = 1 AND p.change_has_label THEN 'snapshot'
-         WHEN p.change_kind = 2 AND NOT p.change_has_label THEN 'revision'
+         WHEN p.change_kind = 1 THEN 'snapshot'
+         WHEN p.change_kind = 2 THEN 'revision'
          ELSE 'unknown'
        END AS change_class,
        f.id IS NOT NULL AS file_present,

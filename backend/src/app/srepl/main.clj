@@ -503,7 +503,8 @@
   (let [file-id (h/parse-uuid file-id)]
     (db/tx-run! sys/system
                 (fn [cfg]
-                  (let [file (bfc/get-file cfg file-id :realize? true :lock-for-update? true)]
+                  (let [file (bfc/get-file cfg file-id :lock-for-update? true)]
+                    (lifecycle/lock-live-file-path cfg file-id)
                     (fsnap/create! cfg file {:label label
                                              :created-by "system"
                                              :keep? true}))))))

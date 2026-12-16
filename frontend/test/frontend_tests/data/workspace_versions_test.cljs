@@ -12,6 +12,8 @@
    [app.common.test-helpers.files :as cthf]
    [app.common.test-helpers.ids-map :as cthi]
    [app.common.time :as ct]
+   [app.common.transit :as transit]
+   [app.common.types.objects-map :as omap]
    [app.common.types.text :as txt]
    [app.common.types.tokens-lib :as ctob]
    [app.common.types.tokens-status :as ctos]
@@ -40,6 +42,7 @@
    [app.util.timers :as tm]
    [beicon.v2.core :as rx]
    [cljs.test :as t :include-macros true]
+   [clojure.core.protocols :as cp]
    [frontend-tests.helpers.async :as async]
    [frontend-tests.helpers.mock :as mock]
    [frontend-tests.helpers.persistence :as thp]
@@ -437,6 +440,7 @@
         (let [label      (str "Plugin after " failure ", preview=" preview?)
               file-id    (uuid/next)
               version-id (uuid/next)
+              opening    {:current-file-id file-id :workspace-load-id (uuid/next)}
               backup     {:id file-id :revn 10}
               snapshot   {:id file-id :revn 5}
               rejected   (atom [])
@@ -444,16 +448,16 @@
               requests   (atom [])
               initialized (atom [])
               at-reject  (atom nil)
-              store      (ptk/store {:state (cond-> {:current-file-id file-id
-                                                     :current-page-id (uuid/next)
-                                                     :files {file-id backup}}
+              store      (ptk/store {:state (cond-> (assoc opening
+                                                           :current-page-id (uuid/next)
+                                                           :files {file-id backup})
                                               preview?
                                               (assoc :files {file-id snapshot}
                                                      :workspace-global {:read-only? true :preview-id version-id}
-                                                     :workspace-versions
-                                                     {:backup backup
-                                                      :preview {:opening {:current-file-id file-id}
-                                                                :token version-id}}))
+                                                     :workspace-versions {:backup backup
+                                                                          :preview {:opening opening
+                                                                                    :phase :preview
+                                                                                    :token (uuid/next)}}))
                                      :on-error #(swap! rejected conj %)})
               reject     (fn [cause]
                            (reset! at-reject
@@ -517,6 +521,7 @@
         read     (rx/subject)
         store    (ptk/store {:state {:current-file-id file-id
                                      :current-team-id (uuid/next)
+                                     :profile {:props {:workspace-visited true}}
                                      :session-id (uuid/next)
                                      :workspace-load-id (uuid/next)
                                      :workspace-undo history
@@ -1274,6 +1279,258 @@
          (t/is (= live (get-in @store [:files file-id])))
          (t/is (= history (:workspace-undo @store)))
          (t/is (dch/restore-edit-blocked? @store file-id)))))))
+
+(t/deftest ^:async leaving-the-workspace-cancels-the-pending-restore-wait
+  (await
+   (with-restore
+     (^:async fn [{:keys [file-id store restore read restored requests errors]}]
+       (confirm-current-restore store)
+       (await (wait-for-restore-request requests :restore-file-snapshot))
+       (rx/push! restore nil)
+       (await (wait-for-restore-request requests :get-file))
+       (ptk/emit! store (dw/finalize-workspace (:current-team-id @store) file-id))
+       (rx/push! read restored)
+       (await (async/settle))
+       (t/is (nil? (:current-file-id @store)))
+       (t/is (empty? @errors))))))
+
+(t/deftest ^:async newer-file-load-preserves-confirmed-restore-guard
+  (await
+   (with-restore
+     (^:async fn [{:keys [file-id store restore read restored requests errors]}]
+       (confirm-current-restore store)
+       (await (wait-for-restore-request requests :restore-file-snapshot))
+       (rx/push! restore nil)
+       (await (wait-for-restore-request requests :get-file))
+       (ptk/emit! store (dw/initialize-file (:current-team-id @store) file-id))
+       (await (async/wait-for #(= 2 (count (filter (comp #{:get-file} first) @requests)))
+                              "the replacement restore read starts"))
+       (t/is (dch/restore-edit-blocked? @store file-id))
+       (rx/push! read restored)
+       (await (async/wait-for-store store #(= restored (get-in @store [:files file-id]))
+                                    "the replacement restore read installs"))
+       (t/is (not (dch/restore-edit-blocked? @store file-id)))
+       (t/is (empty? @errors))))))
+
+(defn- preview-state
+  [file-id]
+  {:current-file-id file-id
+   :current-team-id (uuid/next)
+   :workspace-load-id (uuid/next)
+   :files {file-id {:id file-id :data {:live true}}}})
+
+(defn- watch-preview
+  [state version-id stream events]
+  (let [event (versions/enter-preview version-id)
+        state (ptk/update event state)
+        sub   (->> (ptk/watch event state stream)
+                   (rx/subs! #(swap! events conj %)))]
+    [state sub]))
+
+(t/deftest preview-resolves-snapshot-fragments-before-installing
+  (let [file-id (uuid/next)
+        page-id (uuid/next)
+        fragment-id (uuid/next)
+        version-id (uuid/next)
+        fragment (rx/subject)
+        requests (atom [])
+        events (atom [])
+        snapshot {:id file-id :data {:pages-index {page-id (transit/->Pointer fragment-id {})}}}
+        page {:objects {}}]
+    (with-redefs [rp/cmd! (mock/stub (fn [cmd params]
+                                       (swap! requests conj [cmd params])
+                                       (case cmd
+                                         :get-file-snapshot (rx/of snapshot)
+                                         :get-file-fragment (rx/take 1 fragment))))]
+      (let [[state sub] (watch-preview (preview-state file-id) version-id (rx/subject) events)]
+        (try
+          (t/is (= true (:include-pointers (second (first @requests)))))
+          (t/is (= [:get-file-snapshot :get-file-fragment] (mapv first @requests)))
+          (t/is (= {:file-id file-id :fragment-id fragment-id} (second (second @requests))))
+          (t/is (empty? @events) "Do not install a partially resolved snapshot")
+          (rx/push! fragment {:data page})
+          (t/is (= 1 (count @events)))
+          (t/is (= page (get-in (ptk/update (first @events) state)
+                                [:files file-id :data :pages-index page-id])))
+          (finally (rx/dispose! sub)))))))
+
+(t/deftest preview-accepts-an-inline-snapshot-from-an-older-server
+  (let [file-id (uuid/next)
+        snapshot {:id file-id :data {:pages-index {} :options {:old true}}}
+        requests (atom [])
+        events (atom [])]
+    (with-redefs [rp/cmd! (mock/stub (fn [cmd params]
+                                       (swap! requests conj [cmd params])
+                                       (rx/of snapshot)))]
+      (let [[state sub] (watch-preview (preview-state file-id) (uuid/next) (rx/subject) events)]
+        (try
+          (t/is (= [:get-file-snapshot] (mapv first @requests)))
+          (t/is (= snapshot (get-in (ptk/update (first @events) state) [:files file-id])))
+          (finally (rx/dispose! sub)))))))
+
+(t/deftest preview-falls-back-to-a-materialized-snapshot-on-fragment-failure
+  (let [file-id (uuid/next)
+        fragment-id (uuid/next)
+        version-id (uuid/next)
+        materialized {:id file-id :data {:pages-index {} :components {:complete true}}}
+        requests (atom [])
+        events (atom [])]
+    (with-redefs [rp/cmd! (mock/stub (fn [cmd params]
+                                       (swap! requests conj [cmd params])
+                                       (case cmd
+                                         :get-file-snapshot
+                                         (rx/of (if (:include-pointers params)
+                                                  {:id file-id :data {:pages-index {}
+                                                                      :components (transit/->Pointer fragment-id {})}}
+                                                  materialized))
+                                         :get-file-fragment (rx/throw (ex-info "missing fragment" {})))))]
+      (let [[state sub] (watch-preview (preview-state file-id) version-id (rx/subject) events)]
+        (try
+          (t/is (= [:get-file-snapshot :get-file-fragment :get-file-snapshot] (mapv first @requests)))
+          (t/is (= (-> (second (first @requests))
+                       (dissoc :include-pointers)
+                       (assoc :materialize-nested true))
+                   (second (last @requests))))
+          (t/is (= materialized (get-in (ptk/update (first @events) state) [:files file-id])))
+          (finally (rx/dispose! sub)))))))
+
+(t/deftest preview-falls-back-on-nested-pointers-in-a-lazy-objects-map
+  (let [file-id (uuid/next)
+        page-id (uuid/next)
+        shape-id (uuid/next)
+        fragment-id (uuid/next)
+        nested-id (uuid/next)
+        objects (omap/from-data {shape-id (str "[\"^ \",\"~:nested\",[\"~#penpot/pointer\","
+                                               "[\"~u" nested-id "\",[\"^ \"]]]]")})
+        materialized {:id file-id :data {:pages-index {page-id {:objects {shape-id {:complete true}}}}}}
+        requests (atom [])
+        events (atom [])]
+    (with-redefs [rp/cmd! (mock/stub (fn [cmd params]
+                                       (swap! requests conj [cmd params])
+                                       (case cmd
+                                         :get-file-snapshot
+                                         (rx/of (if (:include-pointers params)
+                                                  {:id file-id :data {:pages-index {page-id (transit/->Pointer fragment-id {})}}}
+                                                  materialized))
+                                         :get-file-fragment (rx/of {:data {:objects objects}}))))]
+      (let [[state sub] (watch-preview (preview-state file-id) (uuid/next) (rx/subject) events)]
+        (try
+          (t/is (= [:get-file-snapshot :get-file-fragment :get-file-snapshot] (mapv first @requests)))
+          (t/is (= materialized (get-in (ptk/update (first @events) state) [:files file-id])))
+          (t/is (empty? (:cache (cp/datafy objects))))
+          (finally (rx/dispose! sub)))))))
+
+(t/deftest preview-validates-objects-without-caching-their-values
+  (let [file-id (uuid/next)
+        page-id (uuid/next)
+        fragment-id (uuid/next)
+        objects (omap/from-data {(uuid/next) (transit/encode-str {:name "shape"})})
+        events (atom [])]
+    (with-redefs [rp/cmd! (mock/stub (fn [cmd _]
+                                       (case cmd
+                                         :get-file-snapshot
+                                         (rx/of {:id file-id :data {:pages-index {page-id (transit/->Pointer fragment-id {})}}})
+                                         :get-file-fragment (rx/of {:data {:objects objects}}))))]
+      (let [[state sub] (watch-preview (preview-state file-id) (uuid/next) (rx/subject) events)]
+        (try
+          (t/is (= 1 (count @events)))
+          (t/is (identical? objects (get-in (ptk/update (first @events) state)
+                                            [:files file-id :data :pages-index page-id :objects])))
+          (t/is (empty? (:cache (cp/datafy objects))))
+          (finally (rx/dispose! sub)))))))
+
+(t/deftest preview-rejects-a-fallback-that-still-has-nested-pointers
+  (let [file-id (uuid/next)
+        page-id (uuid/next)
+        fragment-id (uuid/next)
+        nested (transit/->Pointer (uuid/next) {})
+        requests (atom [])
+        events (atom [])]
+    (with-redefs [rp/cmd! (mock/stub (fn [cmd params]
+                                       (swap! requests conj [cmd params])
+                                       (case cmd
+                                         :get-file-snapshot
+                                         (rx/of {:id file-id :data {:pages-index {page-id
+                                                                                  (if (:include-pointers params)
+                                                                                    (transit/->Pointer fragment-id {})
+                                                                                    {:nested nested})}}})
+                                         :get-file-fragment (rx/of {:data {:nested nested}}))))]
+      (let [[_ sub] (watch-preview (preview-state file-id) (uuid/next) (rx/subject) events)]
+        (try
+          (t/is (= [:get-file-snapshot :get-file-fragment :get-file-snapshot] (mapv first @requests)))
+          (t/is (= [::versions/exit-preview] (mapv ptk/type @events)))
+          (finally (rx/dispose! sub)))))))
+
+(t/deftest preview-does-not-retry-a-failed-snapshot-request
+  (let [file-id (uuid/next)
+        requests (atom [])
+        events (atom [])]
+    (with-redefs [rp/cmd! (mock/stub (fn [cmd params]
+                                       (swap! requests conj [cmd params])
+                                       (rx/throw (ex-info "snapshot failed" {}))))]
+      (let [[_ sub] (watch-preview (preview-state file-id) (uuid/next) (rx/subject) events)]
+        (try
+          (t/is (= [:get-file-snapshot] (mapv first @requests)))
+          (t/is (= [::versions/exit-preview] (mapv ptk/type @events)))
+          (finally (rx/dispose! sub)))))))
+
+(t/deftest preview-exits-if-the-materialized-fallback-also-fails
+  (let [file-id (uuid/next)
+        requests (atom [])
+        events (atom [])]
+    (with-redefs [rp/cmd! (mock/stub (fn [cmd params]
+                                       (swap! requests conj [cmd params])
+                                       (case cmd
+                                         :get-file-snapshot
+                                         (if (:include-pointers params)
+                                           (rx/of {:id file-id :data {:pages-index {}
+                                                                      :components (transit/->Pointer (uuid/next) {})}})
+                                           (rx/throw (ex-info "fallback failed" {})))
+                                         :get-file-fragment (rx/throw (ex-info "missing fragment" {})))))]
+      (let [[_ sub] (watch-preview (preview-state file-id) (uuid/next) (rx/subject) events)]
+        (try
+          (t/is (= [:get-file-snapshot :get-file-fragment :get-file-snapshot] (mapv first @requests)))
+          (t/is (= [::versions/exit-preview] (mapv ptk/type @events)))
+          (finally (rx/dispose! sub)))))))
+
+(t/deftest preview-resolution-is-cancelled-on-workspace-replacement
+  (let [file-id (uuid/next)
+        fragment-id (uuid/next)
+        fragment (rx/subject)
+        stream (rx/subject)
+        events (atom [])
+        requests (atom [])]
+    (with-redefs [rp/cmd! (mock/stub (fn [cmd _]
+                                       (swap! requests conj cmd)
+                                       (case cmd
+                                         :get-file-snapshot (rx/of {:id file-id :data {:pages-index {}
+                                                                                       :components (transit/->Pointer fragment-id {})}})
+                                         :get-file-fragment (rx/take 1 fragment))))]
+      (let [[state sub] (watch-preview (preview-state file-id) (uuid/next) stream events)]
+        (try
+          (rx/push! stream (dw/finalize-workspace (:current-team-id state) file-id))
+          (rx/push! fragment {:data {:complete true}})
+          (t/is (empty? @events))
+          (t/is (= [:get-file-snapshot :get-file-fragment] @requests))
+          (finally (rx/dispose! sub)))))))
+
+(t/deftest preview-result-cannot-replace-the-file-after-preview-exit
+  (let [file-id (uuid/next)
+        fragment (rx/subject)
+        events (atom [])
+        live (preview-state file-id)]
+    (with-redefs [rp/cmd! (mock/stub (fn [cmd _]
+                                       (case cmd
+                                         :get-file-snapshot (rx/of {:id file-id :data {:pages-index {}
+                                                                                       :components (transit/->Pointer (uuid/next) {})}})
+                                         :get-file-fragment (rx/take 1 fragment))))]
+      (let [[state sub] (watch-preview live (uuid/next) (rx/subject) events)]
+        (try
+          (rx/push! fragment {:data {}})
+          (let [exited (update state :workspace-versions dissoc :preview)]
+            (t/is (= (get-in live [:files file-id])
+                     (get-in (ptk/update (first @events) exited) [:files file-id]))))
+          (finally (rx/dispose! sub)))))))
 
 ;; The snapshot RPC commands require the `file-id` (they use it to prune the
 ;; partitions of `file_change`), so every workspace version event sends the

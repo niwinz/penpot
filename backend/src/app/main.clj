@@ -47,8 +47,8 @@
    [app.storage :as-alias sto]
    [app.storage.fs :as-alias sto.fs]
    [app.storage.gc-deleted :as-alias sto.gc-deleted]
+   [app.storage.gc-pending :as-alias sto.gc-pending]
    [app.storage.gc-touched :as-alias sto.gc-touched]
-   [app.storage.pending-gc :as-alias sto.pending-gc]
    [app.storage.s3 :as-alias sto.s3]
    [app.system :as sys]
    [app.util.cron]
@@ -677,8 +677,18 @@
     :run-webhook           (ig/ref ::webhooks/run-webhook-job-def)
     :process-webhook-event (ig/ref ::webhooks/process-webhook-event-job-def)
     :file-gc               (ig/ref :app.tasks.file-gc/job-def)
+    :file-fragments-gc     (ig/ref :app.tasks.file-fragments-gc/job-def)
+    :file-media-gc         (ig/ref :app.tasks.file-media-gc/job-def)
+    :file-thumbnail-gc     (ig/ref :app.tasks.file-thumbnail-gc/job-def)
+    :file-object-thumbnail-gc (ig/ref :app.tasks.file-object-thumbnail-gc/job-def)
+    :purge-file-media-objects (ig/ref :app.tasks.purge-file-media-objects/job-def)
+    :file-fragment-purge-scheduler (ig/ref :app.tasks.file-fragment-purge-scheduler/job-def)
+    :purge-fragment        (ig/ref :app.tasks.purge-fragment/job-def)
+    :file-data-refs-scheduler (ig/ref :app.tasks.file-data-refs-scheduler/job-def)
+    :index-file-data-refs  (ig/ref :app.tasks.index-file-data-refs/job-def)
     :offload-file-data     (ig/ref :app.tasks.offload-file-data/job-def)
-    :file-history-gc       (ig/ref :app.tasks.file-history-gc/job-def)
+    :file-snapshots-gc     (ig/ref :app.tasks.file-snapshots-gc/job-def)
+    :purge-file-snapshot   (ig/ref :app.tasks.purge-file-snapshot/job-def)
     :project-modified      (ig/ref :app.tasks.project-modified/job-def)
     :file-assets-gc        (ig/ref :app.tasks.file-assets-gc/job-def)
     :upload-sessions-gc    (ig/ref :app.tasks.upload-sessions-gc/job-def)
@@ -690,7 +700,7 @@
     :import-binfile        (ig/ref :app.tasks.import-binfile/job-def)
     :storage-gc-deleted    (ig/ref ::sto.gc-deleted/job-def)
     :storage-gc-touched    (ig/ref ::sto.gc-touched/job-def)
-    :storage-pending-gc    (ig/ref ::sto.pending-gc/job-def)
+    :storage-pending-gc    (ig/ref ::sto.gc-pending/job-def)
     :jobs-gc               (ig/ref :app.jobs.gc/job-def)
     :telemetry             (ig/ref :app.tasks.telemetry/job-def)
     :session-gc            (ig/ref ::session/job-def)
@@ -718,11 +728,11 @@
 
    :app.tasks.restore-files/job-def
    {::db/pool     (ig/ref ::db/pool)
+    ::sto/storage (ig/ref ::sto/storage)
     ::mtx/metrics (ig/ref ::mtx/metrics)}
 
    :app.tasks.restore-files/propagation-job-def
    {::db/pool     (ig/ref ::db/pool)
-    ::sto/storage (ig/ref ::sto/storage)
     ::mtx/metrics (ig/ref ::mtx/metrics)}
 
    :app.tasks.demo-purge/job-def
@@ -749,7 +759,11 @@
     ::sto/storage (ig/ref ::sto/storage)
     ::mtx/metrics (ig/ref ::mtx/metrics)}
 
-   :app.tasks.file-history-gc/job-def
+   :app.tasks.file-snapshots-gc/job-def
+   {::db/pool     (ig/ref ::db/pool)
+    ::mtx/metrics (ig/ref ::mtx/metrics)}
+
+   :app.tasks.purge-file-snapshot/job-def
    {::db/pool     (ig/ref ::db/pool)
     ::sto/storage (ig/ref ::sto/storage)}
 
@@ -760,6 +774,17 @@
    {::db/pool     (ig/ref ::db/pool)
     ::sto/storage (ig/ref ::sto/storage)
     ::mtx/metrics (ig/ref ::mtx/metrics)}
+
+   :app.tasks.file-thumbnail-gc/job-def
+   {::db/pool (ig/ref ::db/pool)}
+
+   :app.tasks.file-object-thumbnail-gc/job-def
+   {::db/pool     (ig/ref ::db/pool)
+    ::sto/storage (ig/ref ::sto/storage)}
+
+   :app.tasks.purge-file-media-objects/job-def
+   {::db/pool     (ig/ref ::db/pool)
+    ::sto/storage (ig/ref ::sto/storage)}
 
    :app.tasks.upload-sessions-gc/job-def
    {::db/pool     (ig/ref ::db/pool)
@@ -835,7 +860,7 @@
    {::db/pool     (ig/ref ::db/pool)
     ::mtx/metrics (ig/ref ::mtx/metrics)}
 
-   :app.storage.pending-gc/job-def
+   :app.storage.gc-pending/job-def
    {::db/pool     (ig/ref ::db/pool)
     ::sto/storage (ig/ref ::sto/storage)
     ::mtx/metrics (ig/ref ::mtx/metrics)}
@@ -856,6 +881,29 @@
     ::mtx/metrics (ig/ref ::mtx/metrics)}
 
    :app.tasks.file-gc-scheduler/job-def
+   {::db/pool     (ig/ref ::db/pool)
+    ::mtx/metrics (ig/ref ::mtx/metrics)}
+
+   :app.tasks.file-fragments-gc/job-def
+   {::db/pool (ig/ref ::db/pool)}
+
+   :app.tasks.file-media-gc/job-def
+   {::db/pool     (ig/ref ::db/pool)
+    ::sto/storage (ig/ref ::sto/storage)}
+
+   :app.tasks.file-fragment-purge-scheduler/job-def
+   {::db/pool     (ig/ref ::db/pool)
+    ::mtx/metrics (ig/ref ::mtx/metrics)}
+
+   :app.tasks.purge-fragment/job-def
+   {::db/pool     (ig/ref ::db/pool)
+    ::sto/storage (ig/ref ::sto/storage)}
+
+   :app.tasks.index-file-data-refs/job-def
+   {::db/pool     (ig/ref ::db/pool)
+    ::sto/storage (ig/ref ::sto/storage)}
+
+   :app.tasks.file-data-refs-scheduler/job-def
    {::db/pool     (ig/ref ::db/pool)
     ::mtx/metrics (ig/ref ::mtx/metrics)}
 
@@ -962,10 +1010,25 @@
           :job :session-gc}
 
          {:cron #penpot/cron "0 0 0 * * ?" ;; daily
-          :job :file-history-gc}
+          :job :file-snapshots-gc}
+
+         (when (contains? cf/flags :feature-fdata-pointer-map)
+           {:cron #penpot/cron "0 5 * * * ?" ;; hourly
+            :job :file-fragment-purge-scheduler})
+
+         (when (contains? cf/flags :file-gc-scheduler)
+           {:cron #penpot/cron "0 0 * * * ?" ;; hourly
+            :job :file-gc-scheduler})
+
+         (when (contains? cf/flags :file-data-refs-scheduler)
+           {:cron #penpot/cron "0 20 * * * ?" ;; hourly
+            :job :file-data-refs-scheduler})
 
          {:cron #penpot/cron "0 10 0 * * ?" ;; daily
           :job :file-assets-gc}
+
+         {:cron #penpot/cron "0 10 0 * * ?" ;; daily
+          :job :purge-file-media-objects}
 
          {:cron #penpot/cron "0 15 0 * * ?" ;; daily
           :job :upload-sessions-gc}
@@ -1125,6 +1188,11 @@
    {::db/pool            (ig/ref ::db/pool)
     :app.nitrate/client  (ig/ref :app.nitrate/client)
     ::mtx/metrics        (ig/ref ::mtx/metrics)}
+
+   :app.loggers.audit.consumers.file-change/consumer
+   {::db/pool     (ig/ref ::db/pool)
+    ::jobs/defs   (ig/ref ::jobs/defs)
+    ::mtx/metrics (ig/ref ::mtx/metrics)}
 
    :app.loggers.audit.consumers.telemetry/consumer
    {::db/pool            (ig/ref ::db/pool)

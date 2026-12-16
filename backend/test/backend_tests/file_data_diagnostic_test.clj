@@ -80,11 +80,11 @@
         file-id  (:id file)
         snapshot (uuid/next)
         revision (uuid/next)
-        mismatch (uuid/next)]
+        unnamed  (uuid/next)]
     (th/db-insert! :file-change {:file-id file-id :id snapshot :kind 1 :revn 1
                                  :label "Inline" :data (byte-array [1 2])})
     (th/db-insert! :file-change {:file-id file-id :id revision :kind 2 :revn 2})
-    (th/db-insert! :file-change {:file-id file-id :id mismatch :kind 1 :revn 3})
+    (th/db-insert! :file-change {:file-id file-id :id unnamed :kind 1 :revn 3})
     (let [rows (get-inventory file-id)
           snap (get-row rows snapshot)
           rev  (get-row rows revision)]
@@ -93,7 +93,7 @@
       (t/is (true? (:change-has-inline-data snap)))
       (t/is (= "revision" (:change-class rev)))
       (t/is (false? (:change-has-inline-data rev)))
-      (t/is (= "unknown" (:change-class (get-row rows mismatch)))))))
+      (t/is (= "snapshot" (:change-class (get-row rows unnamed)))))))
 
 (t/deftest matches-only-within-the-requested-file
   (let [profile  (th/create-profile* 1 {:is-active true})

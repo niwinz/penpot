@@ -6,9 +6,11 @@
 
 (ns backend-tests.restore-storage-objects-test
   (:require
+   [app.binfile.common :as bfc]
    [app.common.time :as ct]
    [app.common.uuid :as uuid]
    [app.db :as db]
+   [app.features.file-snapshots :as fsnap]
    [app.srepl.main :as srepl]
    [app.storage :as sto]
    [app.system :as sys]
@@ -106,7 +108,6 @@
                     :id data-id
                     :type "main"
                     :backend "fs"
-                    :deleted-at deadline
                     :storage-object-id sobject})
     (mark-object! sobject)
     (t/is (some? (:deleted-at (find-object sobject))))
@@ -142,3 +143,84 @@
 
     (t/is (some? (th/db-get :team-font-variant {:id font-id})))
     (t/is (nil? (:deleted-at (find-object sobject))))))
+
+(t/deftest trash-and-restore-leave-snapshot-deadlines-and-watermarks-intact
+  (binding [ct/*clock* (ct/fixed-clock (ct/inst "2026-12-03T16:00:00Z"))]
+    (let [profile (th/create-profile* 1)
+          file    (th/create-file* 1 {:profile-id (:id profile)
+                                      :project-id (:default-project-id profile)})
+          file-id (:id file)
+          expiry  (ct/in-future {:days 1})
+          snapshot (fn [revn created-by label deleted-at]
+                     (th/db-update! :file {:revn revn} {:id file-id})
+                     (db/tx-run! th/*system*
+                                 (fn [cfg]
+                                   (fsnap/create! cfg (bfc/get-file cfg file-id :lock-for-update? true)
+                                                  {:profile-id (:id profile)
+                                                   :created-by created-by
+                                                   :label label
+                                                   :deleted-at deleted-at}))))
+          saved   (snapshot 0 "user" "Saved" nil)
+          auto    (snapshot 1 "system" "Automatic" expiry)
+          removed (snapshot 2 "user" "Removed" nil)
+          opts    {::db/remove-deleted false}
+          where   (fn [snapshot] {:id (:id snapshot) :file-id file-id})
+          state   (fn [snapshot]
+                    [(select-keys (th/db-get :file-change (where snapshot) opts)
+                                  [:deleted-at :updated-at])
+                     (:deleted-at (th/db-get :file-data (where snapshot) opts))])]
+      (fsnap/delete! th/*system* {:id (:id removed)
+                                  :file-id file-id :deleted-at (ct/in-future {:days 2})})
+      (let [saved-state   (state saved)
+            auto-state    (state auto)
+            removed-state (state removed)]
+        (th/db-update! :file {:deleted-at (ct/in-future {:days 7})} {:id file-id})
+        (t/is (= saved-state (state saved)))
+        (t/is (= auto-state (state auto)))
+        (t/is (= removed-state (state removed)))
+        (binding [ct/*clock* (ct/fixed-clock expiry)]
+          (restore-file! file-id)
+          (th/run-task! :purge-file-snapshot {:file-id file-id :snapshot-id (:id auto)})
+          (t/is (some? (th/db-get :file {:id file-id})))
+          (t/is (= saved-state (state saved)))
+          (t/is (= removed-state (state removed)))
+          (t/is (nil? (th/db-get :file-change (where auto) opts)))
+          (t/is (nil? (th/db-get :file-data (where auto) opts))))))))
+
+(t/deftest restoring-a-file-revives-only-snapshot-storage-that-inherited-its-deadline
+  (binding [ct/*clock* (ct/fixed-clock (ct/inst "2026-12-03T16:00:00Z"))]
+    (let [profile    (th/create-profile* 1)
+          file-id    (:id (th/create-file* 1 {:profile-id (:id profile)
+                                              :project-id (:default-project-id profile)}))
+          trash-date (ct/in-future {:days 7})
+          own-date   (ct/in-future {:days 2})
+          stored     (fn [revn label deleted-at]
+                       (th/db-update! :file {:revn revn} {:id file-id})
+                       (let [snapshot (db/tx-run! th/*system*
+                                                  (fn [cfg]
+                                                    (fsnap/create! cfg (bfc/get-file cfg file-id :lock-for-update? true)
+                                                                   {:profile-id (:id profile)
+                                                                    :created-by "user"
+                                                                    :label label})))
+                             where    {:file-id file-id :id (:id snapshot)}
+                             bytes    (:data (th/db-get :file-data where))
+                             object   (put-object! "file-data" (assoc where ::sto/content (sto/content bytes)))]
+                         (th/db-update! :file-change {:deleted-at deleted-at} where)
+                         (th/db-update! :file-data {:storage-object-id (:id object)
+                                                    :backend "storage"
+                                                    :data nil}
+                                        where)
+                         (mark-object! (:id object))
+                         [where (:id object)]))
+          [inherited revived-object] (stored 0 "Inherited deadline" trash-date)
+          [removed removed-object]   (stored 1 "Separate deadline" own-date)
+          opts {::db/remove-deleted false}]
+      (th/db-update! :file {:deleted-at trash-date} {:id file-id})
+      (restore-file! file-id)
+
+      (t/is (some? (th/db-get :file-change inherited)))
+      (t/is (some? (th/db-get :file-data inherited)))
+      (t/is (nil? (:deleted-at (find-object revived-object))))
+      (t/is (= own-date (:deleted-at (th/db-get :file-change removed opts))))
+      (t/is (nil? (:deleted-at (th/db-get :file-data removed opts))))
+      (t/is (some? (:deleted-at (find-object removed-object)))))))
