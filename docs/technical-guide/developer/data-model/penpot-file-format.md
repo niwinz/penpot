@@ -490,7 +490,9 @@ Each storage object has:
 
 The export writes a `bucket` label for compatibility. The importer ignores this label, including unknown or malformed values, and chooses the destination bucket from the reference: image originals and image thumbnails use `file-media-object`, while page and frame thumbnails use `file-object-thumbnail`.
 
-A referenced object must be included in the package; the importer rejects a missing object instead of resolving its identifier against existing storage. When references require the same content in different buckets, the importer stores an object for each required bucket. It does not persist objects that no imported reference uses.
+The importer never resolves a missing object against existing Storage. A missing page or frame thumbnail object rejects the import; image originals and optional image thumbnails follow the recovery rules below. When references require the same content in different buckets, the importer stores an object for each required bucket. It does not persist objects that no imported reference uses.
+
+The importer reads each JSON entry it uses as one UTF-8 value followed only by JSON whitespace. It checks the full decompressed length and ZIP CRC, and counts all the bytes against the configured text limits. A present but damaged entry is not a missing image.
 
 #### Example
 
@@ -512,9 +514,11 @@ An export writes a media reference under each file that uses the image, includin
 
 Penpot can recover an exact image reference from another readable file, even if there is no library link. A current member of the same live, visible team can recover the image from a file marked for deletion when its project is live. This does not grant access to the marked design or change its deletion state.
 
-On v3 import, each design gets new media rows. If the image record is unavailable under that design, Penpot can use an unambiguous original already present under another file in the archive. It does not look up missing media IDs on the destination instance. When there is no recoverable original, export and v3 import keep the surrounding design and use a transparent image where needed. Penpot omits a missing optional image thumbnail and keeps the original. Invalid or incomplete archive structures still fail validation.
+On v3 import, each design gets new media rows. A usable row under that design takes precedence. Otherwise, Penpot looks for the exact media ID under other files in the archive and uses the original only if it can identify it unambiguously. Candidates may point to one complete archive object, or to objects with identical verified content and the same normalized MIME type. Differences in dimensions or other descriptive fields do not make those originals ambiguous. Penpot does not look up missing media IDs on the destination instance.
 
-`files/{file-id}.json` can include an optional `mediaCatalog` array of UUIDs for that file's explicit image catalog. These UUIDs identify the file's media entries, not the objects in `objects/`. A reader does not need to infer membership from every image used in the design. Older readers such as 2.20.0 ignore this field and retain their existing catalog behavior. They also have existing limits in remapping SVG image metadata and v1 catalog Storage pointers.
+When there is no recoverable original, export and v3 import keep the surrounding design and use a transparent image where needed. Penpot omits a missing optional image thumbnail and keeps the original. When candidates for a recovered original disagree on its thumbnail, Penpot omits it rather than choosing one. Invalid or incomplete archive structures still fail validation.
+
+`files/{file-id}.json` can include an optional `mediaCatalog` array of UUIDs for that file's explicit image catalog. These UUIDs identify media entries, not the objects in `objects/`. The importer validates the list and rebuilds complete entries from the resulting file-local media rows. It omits unavailable images that only appear in the catalog and does not add images just because the design uses them. Older readers such as 2.20.0 ignore this field and retain their existing catalog behavior. They also have existing limits in remapping SVG image metadata and v1 catalog Storage pointers.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|

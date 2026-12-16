@@ -9,7 +9,81 @@
    [app.binfile.common :as bfc]
    [app.binfile.v3 :as v3]
    [app.common.uuid :as uuid]
-   [clojure.test :as t]))
+   [clojure.test :as t])
+  (:import
+   java.io.ByteArrayInputStream
+   java.io.IOException
+   java.nio.charset.StandardCharsets
+   java.util.zip.CRC32
+   java.util.zip.ZipEntry))
+
+(defn- json-entry
+  [^bytes content]
+  (let [crc (CRC32.)]
+    (.update crc content)
+    (doto (ZipEntry. "manifest.json")
+      (.setSize (alength content))
+      (.setCrc (.getValue crc)))))
+
+(defn- utf8
+  ^bytes [^String value]
+  (.getBytes value StandardCharsets/UTF_8))
+
+(defn- read-json-entry
+  [cfg entry stream]
+  (with-redefs-fn {#'v3/zip-entry-stream (constantly stream)}
+    #(@#'v3/read-entry cfg nil entry)))
+
+(defn- read-error
+  [cfg entry stream]
+  (try
+    (read-json-entry cfg entry stream)
+    nil
+    (catch clojure.lang.ExceptionInfo cause
+      (ex-data cause))))
+
+(t/deftest json-entry-counts-its-complete-utf8-content-once
+  (let [content (utf8 "{\"name\":\"árbol\"}\t\r\n ")
+        cfg     (@#'v3/setup-limits {::bfc/import-max-text-total-size (alength content)})]
+    (t/is (= {:name "árbol"}
+             (read-json-entry cfg (json-entry content) (ByteArrayInputStream. content))))
+    (t/is (= (alength content) @(::v3/accumulated-total-text-size cfg)))))
+
+(t/deftest json-entry-rejects-a-checksum-mismatch
+  (let [entry   (json-entry (utf8 "{\"name\":\"Oak\"}"))
+        content (utf8 "{\"name\":\"Ash\"}")
+        error   (read-error (@#'v3/setup-limits {}) entry (ByteArrayInputStream. content))]
+    (t/is (= :validation (:type error)))
+    (t/is (= :inconsistent-penpot-file (:code error)))))
+
+(t/deftest json-entry-rejects-a-length-mismatch
+  (let [content (utf8 "{\"name\":\"Oak\"}")
+        entry   (doto (json-entry content) (.setSize (inc (alength content))))
+        error   (read-error (@#'v3/setup-limits {}) entry (ByteArrayInputStream. content))]
+    (t/is (= :inconsistent-penpot-file (:code error)))))
+
+(t/deftest json-entry-requires-a-single-value
+  (let [content (utf8 "[] []")
+        error   (read-error (@#'v3/setup-limits {}) (json-entry content) (ByteArrayInputStream. content))]
+    (t/is (= :inconsistent-penpot-file (:code error)))))
+
+(t/deftest json-entry-charges-trailing-whitespace-to-the-text-budget
+  (let [content (utf8 (str "{}" (apply str (repeat 9000 " "))))
+        cfg     (@#'v3/setup-limits {::bfc/import-max-text-total-size 8192})
+        error   (read-error cfg (json-entry content) (ByteArrayInputStream. content))]
+    (t/is (= :binfile-text-total-too-large (:code error)))))
+
+(t/deftest json-entry-preserves-an-operational-read-error
+  (let [cause  (IOException. "unable to read archive")
+        stream (proxy [ByteArrayInputStream] [(byte-array 0)]
+                 (read
+                   ([] (throw cause))
+                   ([_] (throw cause))
+                   ([_ _ _] (throw cause))))]
+    (t/is (identical? cause
+                      (try
+                        (read-json-entry (@#'v3/setup-limits {}) (json-entry (utf8 "{}")) stream)
+                        (catch IOException error error))))))
 
 (t/deftest prescan-ignores-entries-outside-the-manifest
   (let [file-id (uuid/next)

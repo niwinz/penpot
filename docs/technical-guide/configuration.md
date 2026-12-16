@@ -1192,6 +1192,12 @@ PENPOT_BINFILE_IMPORT_MAX_ZIP_ENTRIES: 500000
 
 Raise a limit only as far as your server's memory allows: the import reads each design data entry into memory. These limits apply to the current `.penpot` format. Files in the deprecated v1 format keep a fixed 100 MiB limit per media object.
 
+### Temporary space for `.penpot` export
+
+The server prepares a private copy of each distinct image original or image thumbnail it reads for an export. Allow local disk space for the sum of those copies, in addition to the `.penpot` output if it is written to disk. Each export attempt keeps its copies in a private `penpot.binfile.media.*` directory under `/tmp/penpot` and removes them when it finishes, fails, or is canceled. Penpot does not expire these directories by age while the attempt runs.
+
+An abrupt process exit can leave a directory behind. Remove only directories known to belong to a stopped process. On a shared temporary volume, confirm that no running backend or worker owns the directory. Do not use its age alone to decide.
+
 ### Legacy v1 imports
 
 Penpot disables import of deprecated v1 `.penpot` files by default. To import a self-contained v1 package, set `PENPOT_FLAGS: [...] enable-binfile-v1-import` on the backends and workers that handle imports. This setting does not grant project access or affect v3 import and export. Opt-in v1 import still rejects images whose metadata or original bytes are missing from the package. It can omit a missing optional image thumbnail.

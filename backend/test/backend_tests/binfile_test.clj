@@ -4743,6 +4743,123 @@
      :sobject sobject
      :storage storage}))
 
+(defn- v3-recovery-fixture
+  []
+  (let [profile      (th/create-profile* 1)
+        {:keys [file row storage sobject]} (prepare-file-with-media-object profile)
+        color-id     (uuid/next)
+        donor        (fn [i] (th/create-file* i {:profile-id (:id profile)
+                                                 :project-id (:default-project-id profile)}))
+        donors       (sort [(-> (donor 2) :id) (-> (donor 3) :id)])
+        consumer     (:id file)
+        path         (tmp/tempfile)
+        color        {:id color-id :name "Image" :image (select-keys row [:id :mtype :width :height])}]
+    (try
+      (db/tx-run! th/*system*
+                  (fn [cfg]
+                    (let [file (bfc/get-file cfg consumer :realize? true)]
+                      (bfc/update-file! cfg (assoc-in file [:data :colors color-id] color)))))
+      (v3/export-files! (assoc th/*system*
+                               ::bfc/file-ids (conj (set donors) consumer)
+                               ::bfc/export-type :detach-libraries
+                               ::bfc/output path))
+      (let [entries (read-zip-entries path)
+            row-key (some #(when (media-entry? %) %) (keys entries))
+            media   (read-json-entry (get entries row-key))]
+        {:profile profile :entries entries :media media :row-key row-key
+         :consumer consumer :color-id color-id :donors donors
+         :original (sto/get-object-bytes storage sobject)})
+      (finally
+        (fs/delete path)))))
+
+(defn- put-donor-row
+  [entries donor media]
+  (assoc entries (str "files/" donor "/media/" (:id media) ".json")
+         (cjson/encode media)))
+
+(defn- put-original
+  [entries ^bytes bytes content-type ext]
+  (let [id (str (uuid/next))]
+    [(assoc entries (str "objects/" id ".json")
+            (cjson/encode {:id id :content-type content-type :size (alength bytes)})
+            (str "objects/" id ext) bytes)
+     id]))
+
+(defn- get-recovered-image
+  [{:keys [profile color-id]} entries]
+  (let [path    (write-zip-entries entries)
+        storage (sto/resolve th/*system*)]
+    (try
+      (let [file (->> (:file-ids (import-zip profile path))
+                      (map #(bfc/get-file th/*system* % :realize? true :read-only? true))
+                      (some #(when (get-in % [:data :colors color-id]) %)))
+            id   (get-in file [:data :colors color-id :image :id])
+            row  (th/db-get :file-media-object {:id id})]
+        (t/is (= (:id file) (:file-id row)))
+        (t/is (= (:media-id row) (get-in file [:data :media id :media-id])))
+        {:row row
+         :bytes (some->> (:media-id row) (sto/get-object storage) (sto/get-object-bytes storage))})
+      (finally
+        (fs/delete path)))))
+
+(t/deftest v3-recovers-one-original-despite-conflicting-donor-descriptions
+  (let [{:keys [entries media row-key original donors] :as fixture} (v3-recovery-fixture)
+        [first-donor second-donor] donors
+        entries (-> entries
+                    (dissoc row-key)
+                    (put-donor-row first-donor (assoc media :name "First" :width 101))
+                    (put-donor-row second-donor (assoc media :name "Second"
+                                                       :width 102 :thumbnail-id (:media-id media))))
+        forward (get-recovered-image fixture entries)
+        reverse (get-recovered-image fixture
+                                     (map-json-entries entries #{"manifest.json"} #(update % :files reverse)))]
+    (t/is (= (sto/calculate-hash original)
+             (some-> (:bytes forward) sto/calculate-hash)
+             (some-> (:bytes reverse) sto/calculate-hash)))
+    (t/is (= "First" (get-in forward [:row :name]) (get-in reverse [:row :name])))
+    (t/is (= 101 (get-in forward [:row :width]) (get-in reverse [:row :width])))
+    (t/is (nil? (get-in forward [:row :thumbnail-id])))
+    (t/is (nil? (get-in reverse [:row :thumbnail-id])))))
+
+(t/deftest v3-recovers-equivalent-originals-with-different-object-ids
+  (let [{:keys [entries media row-key original donors] :as fixture} (v3-recovery-fixture)
+        [first-donor second-donor] donors
+        [entries alternate] (put-original (dissoc entries row-key) original "Image/JPEG; q=1" ".jpg")
+        entries (-> entries
+                    (put-donor-row first-donor media)
+                    (put-donor-row second-donor (assoc media :media-id alternate))
+                    ;; The consumer's own record is present but its original is missing.
+                    (assoc row-key (cjson/encode (assoc media :media-id (uuid/next)))))
+        result  (get-recovered-image fixture entries)]
+    (t/is (= (sto/calculate-hash original) (some-> (:bytes result) sto/calculate-hash)))))
+
+(t/deftest v3-does-not-combine-object-declarations-with-incompatible-mime-types
+  (let [{:keys [entries media row-key original donors] :as fixture} (v3-recovery-fixture)
+        [first-donor second-donor] donors
+        [entries alternate] (put-original (dissoc entries row-key) original "image/png" ".png")
+        entries (-> entries
+                    (put-donor-row first-donor media)
+                    (put-donor-row second-donor (assoc media :media-id alternate)))
+        result  (get-recovered-image fixture entries)]
+    (t/is (= "image/png" (get-in result [:row :mtype])))
+    (t/is (= 1 (get-in result [:row :width])))
+    (t/is (not= (sto/calculate-hash original) (some-> (:bytes result) sto/calculate-hash)))))
+
+(t/deftest v3-substitutes-an-ambiguous-original-but-prefers-a-usable-local-row
+  (let [{:keys [entries media row-key original donors] :as fixture} (v3-recovery-fixture)
+        [first-donor second-donor] donors
+        other   (with-open [input (io/input-stream (th/tempfile "backend_tests/test_files/sample2.jpg"))]
+                  (io/read input))
+        [entries alternate] (put-original entries other "image/jpeg" ".jpg")
+        entries (-> entries
+                    (put-donor-row first-donor media)
+                    (put-donor-row second-donor (assoc media :media-id alternate)))
+        absent  (get-recovered-image fixture (dissoc entries row-key))
+        own     (get-recovered-image fixture entries)]
+    (t/is (= 1 (get-in absent [:row :width])))
+    (t/is (= "image/png" (get-in absent [:row :mtype])))
+    (t/is (= (sto/calculate-hash original) (some-> (:bytes own) sto/calculate-hash)))))
+
 (t/deftest import-v3-ignores-storage-bucket-label
   (let [profile (th/create-profile* 1)
         {:keys [file sobject storage]} (prepare-file-with-media-object profile)
@@ -5201,6 +5318,59 @@
                     (update-in [:data :pages-index page-id :objects uuid/zero :shapes] conj img-id))]
     {:profile profile :pair [file [row]] :shape-path [:data :pages-index page-id :objects img-id]
      :object {:id (:id sobject) :meta (meta sobject) :blob (sto/get-object-bytes storage sobject)}}))
+
+(def ^:private nested-fill-migration "0013-clear-invalid-strokes-and-fills")
+
+(defn- check-imported-fill
+  [file-id shape-path original]
+  (let [file    (bfc/get-file th/*system* file-id :realize? true :read-only? true)
+        image   (get-in file (into shape-path [:fills 0 :fill-image]))
+        row     (th/db-get :file-media-object {:id (:id image)})
+        storage (sto/resolve th/*system*)
+        stored  (some->> (:media-id row) (sto/get-object storage))]
+    (t/is (uuid? (:id image)))
+    (t/is (contains? (:migrations file) nested-fill-migration))
+    (t/is (= file-id (:file-id row)))
+    (t/is (some? stored))
+    (when stored
+      (t/is (= (sto/calculate-hash (:blob original))
+               (sto/calculate-hash (sto/get-object-bytes storage stored)))))))
+
+(t/deftest v1-import-preserves-a-legacy-nested-fill-with-a-text-id
+  (let [{:keys [profile pair shape-path object]} (v1-local-media-fixture)
+        [file rows] pair
+        file    (-> file
+                    (update :migrations disj nested-fill-migration)
+                    (update-in (conj shape-path :fills)
+                               (fn [fills]
+                                 [{:fills (update-in fills [0 :fill-image :id] str)}])))
+        archive (v1-archive [[file rows]] [object])
+        id      (first (:file-ids (import-v1-bytes profile archive)))]
+    (check-imported-fill id shape-path object)))
+
+(t/deftest v3-import-preserves-a-legacy-nested-fill-with-a-text-id
+  (let [{:keys [profile pair shape-path object]} (v1-local-media-fixture)
+        file    (first pair)
+        [_ _ page-id _ shape-id] shape-path
+        base    (str "files/" (:id file))
+        update-entry
+        (fn [entries path f]
+          (update entries path #(cjson/encode (f (read-json-entry %)))))
+        _       (db/tx-run! th/*system* #(bfc/update-file! % file))
+        input   (export-to-zip (:id file))
+        archive (-> (read-zip-entries input)
+                    (update-entry (str base ".json")
+                                  #(update % :migrations (fn [ids] (into [] (remove #{nested-fill-migration}) ids))))
+                    (update-entry (str base "/pages/" page-id "/" shape-id ".json")
+                                  #(update % :fills (fn [fills] [{:fills fills}])))
+                    (write-zip-entries))]
+    (try
+      ;; Keep the normal migration baseline except for the migration under test.
+      (let [id (first (:file-ids (import-zip profile archive)))]
+        (check-imported-fill id shape-path object))
+      (finally
+        (fs/delete input)
+        (fs/delete archive)))))
 
 (t/deftest v1-repeated-media-ids-belong-to-each-pair
   (let [{:keys [profile pair shape-path object]} (v1-local-media-fixture)

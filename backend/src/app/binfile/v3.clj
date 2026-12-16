@@ -49,14 +49,21 @@
    [datoteka.fs :as fs]
    [datoteka.io :as io])
   (:import
+   java.io.BufferedReader
+   java.io.EOFException
    java.io.File
    java.io.FilterInputStream
    java.io.InputStream
+   java.io.InputStreamReader
    java.io.OutputStreamWriter
+   java.io.PushbackReader
    java.lang.AutoCloseable
+   java.nio.charset.CharacterCodingException
+   java.nio.charset.StandardCharsets
    java.util.zip.CheckedInputStream
    java.util.zip.CRC32
    java.util.zip.ZipEntry
+   java.util.zip.ZipException
    java.util.zip.ZipFile
    java.util.zip.ZipOutputStream))
 
@@ -207,8 +214,16 @@
 (def validate-manifest
   (sm/check-fn schema:manifest))
 
-(def validate-file
-  (sm/check-fn ctf/schema:file))
+(def ^:private valid-file?
+  (sm/lazy-validator schema:file))
+
+(defn- validate-file
+  [file]
+  (when-not (valid-file? file)
+    (ex/raise :type :validation
+              :code :inconsistent-penpot-file
+              :hint "invalid penpot file metadata"))
+  file)
 
 (def validate-page
   (sm/check-fn ctp/schema:page))
@@ -619,28 +634,59 @@
          ::max-binary-entry-size (or (::bfc/import-max-binary-entry-size cfg) bfc/default-max-binary-entry-size)
          ::max-zip-entries (or (::bfc/import-max-zip-entries cfg) bfc/default-max-zip-entries)))
 
-(defn- zip-entry-reader
-  "Opens a UTF-8 reader over a zip entry, enforcing the per-entry
-  decompressed-size cap on the actual bytes streamed through it and
-  accounting the same bytes against the shared job-wide budget.
-  A cheap pre-check on the entry-declared size rejects obvious bombs without
-  opening the stream; the streaming counters remain the authoritative guard
-  because the declared size is attacker-controlled metadata."
-  [cfg ^ZipFile input ^ZipEntry entry]
-  (let [entry-name (zip-entry-name entry)
-        declared   (get-zip-entry-size entry)
-        max-size   (::max-text-entry-size cfg)]
-    (when (and (not (neg? declared)) (> declared (long max-size)))
-      (ex/raise :type :validation
-                :code :binfile-text-entry-too-large
-                :hint (str "zip entry exceeds maximum size: " entry-name)
-                :path entry-name
-                :max max-size
-                :found declared))
-    (-> (zip-entry-stream input entry)
-        (size-limiting-stream max-size :binfile-text-entry-too-large entry-name)
-        (size-limiting-stream (::max-text-total-size cfg) :binfile-text-total-too-large entry-name (::accumulated-total-text-size cfg))
-        (io/reader :encoding "UTF-8"))))
+(defn- invalid-json-entry
+  []
+  (ex/raise :type :validation
+            :code :inconsistent-penpot-file
+            :hint "invalid json entry in penpot file"))
+
+(defn- read-entry
+  "Read exactly one JSON value and verify the complete decompressed entry.
+   Count bytes once against both limits, including trailing whitespace."
+  ([cfg input entry]
+   (read-entry cfg input entry json/read-kebab-key))
+  ([cfg ^ZipFile input ^ZipEntry entry key-fn]
+   (let [entry-name (zip-entry-name entry)
+         declared   (get-zip-entry-size entry)
+         max-size   (::max-text-entry-size cfg)
+         counter    (atom 0)
+         crc        (CRC32.)]
+     (when (> declared (long max-size))
+       (ex/raise :type :validation
+                 :code :binfile-text-entry-too-large
+                 :hint (str "zip entry exceeds maximum size: " entry-name)
+                 :path entry-name
+                 :max max-size
+                 :found declared))
+     (try
+       (let [input (-> (zip-entry-stream input entry)
+                       (size-limiting-stream max-size :binfile-text-entry-too-large entry-name counter)
+                       (size-limiting-stream (::max-text-total-size cfg) :binfile-text-total-too-large
+                                             entry-name (::accumulated-total-text-size cfg)))]
+         (with-open [reader (-> (CheckedInputStream. input crc)
+                                (InputStreamReader. (.newDecoder StandardCharsets/UTF_8))
+                                (BufferedReader.)
+                                (PushbackReader. 64))]
+           (let [value (json/read reader :key-fn key-fn)]
+             ;; Use the parser's pushback reader so its lookahead is not lost.
+             (loop []
+               (case (.read reader)
+                 -1 nil
+                 (9 10 13 32) (recur)
+                 (invalid-json-entry)))
+             (when-not (and (= @counter declared) (= (.getValue crc) (.getCrc entry)))
+               (invalid-json-entry))
+             value)))
+       (catch Exception cause
+         ;; data.json reports syntax errors as plain Exception or EOFException.
+         ;; Preserve structured limits and operational I/O errors as-is.
+         (if (or (= Exception (class cause))
+                 (instance? EOFException cause)
+                 (instance? NumberFormatException cause)
+                 (instance? CharacterCodingException cause)
+                 (instance? ZipException cause))
+           (invalid-json-entry)
+           (throw cause)))))))
 
 (defn- zip-entry-storage-content
   "Wraps a ZipFile and ZipEntry into a penpot storage compatible
@@ -684,10 +730,7 @@
 
 (defn- read-manifest
   [cfg ^ZipFile input]
-  (let [entry (get-zip-entry input "manifest.json")]
-    (with-open [^AutoCloseable reader (zip-entry-reader cfg input entry)]
-      (let [manifest (json/read reader :key-fn json/read-kebab-key)]
-        (decode-manifest manifest)))))
+  (decode-manifest (read-entry cfg input (get-zip-entry input "manifest.json"))))
 
 (def ^:private file-object-entry-categories
   "Zip path segments that hold per-file object entries on the
@@ -781,13 +824,6 @@
             (index-entry-name index (zip-entry-name entry) entry))
           {}
           entries))
-
-(defn- read-entry
-  ([cfg ^ZipFile input entry]
-   (read-entry cfg input entry json/read-kebab-key))
-  ([cfg ^ZipFile input entry key-fn]
-   (with-open [^AutoCloseable reader (zip-entry-reader cfg input entry)]
-     (json/read reader :key-fn key-fn))))
 
 (defn- read-file
   [{:keys [::bfc/input ::bfc/timestamp] :as cfg} file-id]
@@ -1077,11 +1113,9 @@
                    (cond-> (:options file)
                      (assoc :options (:options file)))
                    (cond-> (:tokens-source file)
-                     (assoc :tokens-source (bfc/lookup-index (:tokens-source file))))
-                   (cond-> (seq (:media-catalog file))
-                     (assoc :media (into {} (map (fn [id] [id {:id id}]))
-                                         (:media-catalog file)))))
+                     (assoc :tokens-source (bfc/lookup-index (:tokens-source file)))))
 
+          catalog (:media-catalog file)
           file (-> (select-keys file bfc/file-attrs)
                    (assoc :id file-id')
                    (assoc :data data)
@@ -1094,7 +1128,7 @@
                    (dissoc :tokens-source))
           file (bfc/process-file cfg file :media-local true)
           {:keys [file rows]}
-          (bfmedia/prepare-import cfg (:import-media-index @bfc/*state*) file-id file)
+          (bfmedia/prepare-import cfg (:import-media-index @bfc/*state*) file-id file catalog)
           file (ctf/check-file file)]
 
       (doseq [[index row] (d/enumerate rows)]
@@ -1242,7 +1276,11 @@
                                   (assoc ::sto/deduplicate? true)
                                   (assoc ::sto/touched-at timestamp))
                       sobject (sto/put-object! storage params)]
-                  (vswap! bfc/*state* bfc/assoc-storage-id id bucket (:id sobject)))))))))))
+                  (vswap! bfc/*state*
+                          (fn [state]
+                            (cond-> (bfc/assoc-storage-id state id bucket (:id sobject))
+                              (= bucket (:media bfc/storage-bucket-by-kind))
+                              (assoc-in [:import-media-originals id] [(:content-type object) hash size])))))))))))))
 
 (defn- add-to-file
   "Add a resolved library entry to a file in the file-grouped resolution.
@@ -1358,7 +1396,9 @@
   (vswap! bfc/*state* update :index bfc/update-index (:files manifest) :id)
 
   (import-storage-objects cfg)
-  (vswap! bfc/*state* #(assoc % :import-media-index (bfmedia/index-import-rows (:input-cache %))))
+  (vswap! bfc/*state*
+          (fn [{:keys [input-cache import-media-originals] :as state}]
+            (assoc state :import-media-index (bfmedia/index-import-rows input-cache import-media-originals))))
 
   ;; Pre-resolve external libraries and add their id mappings to the index
   ;; BEFORE importing files. This allows relink-refs (inside process-file)
@@ -1483,29 +1523,30 @@
   (let [id (uuid/next)
         tp (ct/tpoint)
         ab (volatile! false)
-        cs (volatile! nil)
-        state (volatile! (bfc/initial-state))]
+        cs (volatile! nil)]
 
     (try
       (l/info :hint "start exportation" :export-id (str id))
-      (binding [bfc/*state* state]
-        (with-open [^AutoCloseable output (io/output-stream output)]
-          (with-open [^AutoCloseable output (ZipOutputStream. output)]
-            (db/tx-run! (db/own-transaction cfg)
-                        (fn [cfg]
-                          (db/exec-one! cfg ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"])
-                          (bfc/set-transaction-idle-timeout cfg)
-                          (when (contains? cfg ::bfc/profile-id)
-                            (doseq [file-id file-ids]
-                              (when-not (and (uuid? (::bfc/profile-id cfg))
-                                             (:can-read (perms/get-file-read-permissions
-                                                         cfg (::bfc/profile-id cfg) file-id)))
-                                (ex/raise :type :not-found
-                                          :code :object-not-found
-                                          :hint "not found"))))
-                          (let [cfg (assoc cfg ::output output ::bfc/export-read-only true)]
-                            (export-files cfg)
-                            (export-storage-objects cfg)))))))
+      (binding [bfc/*state* (volatile! (bfc/initial-state))]
+        (bfmedia/with-export-scratch
+          (fn []
+            (with-open [^AutoCloseable output (io/output-stream output)]
+              (with-open [^AutoCloseable output (ZipOutputStream. output)]
+                (db/tx-run! (db/own-transaction cfg)
+                            (fn [cfg]
+                              (db/exec-one! cfg ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"])
+                              (bfc/set-transaction-idle-timeout cfg)
+                              (when (contains? cfg ::bfc/profile-id)
+                                (doseq [file-id file-ids]
+                                  (when-not (and (uuid? (::bfc/profile-id cfg))
+                                                 (:can-read (perms/get-file-read-permissions
+                                                             cfg (::bfc/profile-id cfg) file-id)))
+                                    (ex/raise :type :not-found
+                                              :code :object-not-found
+                                              :hint "not found"))))
+                              (let [cfg (assoc cfg ::output output ::bfc/export-read-only true)]
+                                (export-files cfg)
+                                (export-storage-objects cfg)))))))))
 
       (catch java.util.zip.ZipException cause
         (vreset! cs cause)
@@ -1528,8 +1569,6 @@
         (throw cause))
 
       (finally
-        (binding [bfc/*state* state]
-          (bfmedia/cleanup-export))
         (l/info :hint "exportation finished" :export-id (str id)
                 :elapsed (str (inst-ms (tp)) "ms")
                 :aborted @ab

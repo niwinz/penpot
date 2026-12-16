@@ -9,9 +9,12 @@
    [app.binfile.common :as bfc]
    [app.binfile.media :as bfm]
    [app.binfile.v3 :as v3]
+   [app.common.files.changes :as changes]
    [app.common.files.media-refs :as media]
+   [app.common.json :as json]
    [app.common.thumbnails :as thumbnails]
    [app.common.time :as ct]
+   [app.common.types.file :as ctf]
    [app.common.uuid :as uuid]
    [app.db :as db]
    [app.storage :as sto]
@@ -23,6 +26,7 @@
   (:import
    java.io.ByteArrayInputStream
    java.io.InputStream
+   java.io.SequenceInputStream
    java.util.zip.ZipEntry
    java.util.zip.ZipFile
    java.util.zip.ZipOutputStream
@@ -122,6 +126,13 @@
                 (let [file (bfc/get-file cfg (:id file) :realize? true)]
                   (bfc/update-file! cfg (using-image file image))))))
 
+(defn- save-image-catalog
+  [file image]
+  (db/tx-run! th/*system*
+              (fn [cfg]
+                (let [file (bfc/get-file cfg (:id file) :realize? true)]
+                  (bfc/update-file! cfg (assoc-in file [:data :media (:id image)] image))))))
+
 (defn- export-file
   [profile files path]
   (v3/export-files! (bfc/export-cfg th/*system*
@@ -140,15 +151,40 @@
                             ::bfc/project-id (:default-project-id profile)))))
 
 (defn- rewrite-zip
-  [source target entry-name]
-  (with-open [source (ZipFile. (fs/file source))
-              target (ZipOutputStream. (io/output-stream target))]
-    (doseq [^ZipEntry entry (enumeration-seq (.entries source))]
-      (when-let [name (entry-name (.getName entry))]
-        (.putNextEntry target (ZipEntry. name))
-        (with-open [^InputStream input (.getInputStream source entry)]
-          (.transferTo input target))
-        (.closeEntry target)))))
+  ([source target entry-name]
+   (rewrite-zip source target entry-name
+                (fn [_ ^InputStream input output] (.transferTo input output))))
+  ([source target entry-name write]
+   (with-open [source (ZipFile. (fs/file source))
+               target (ZipOutputStream. (io/output-stream target))]
+     (doseq [^ZipEntry entry (enumeration-seq (.entries source))]
+       (when-let [name (entry-name (.getName entry))]
+         (.putNextEntry target (ZipEntry. name))
+         (with-open [input (.getInputStream source entry)]
+           (write name input target))
+         (.closeEntry target))))))
+
+(defn- write-json
+  [output value]
+  (let [writer (io/writer output :encoding "UTF-8")]
+    (json/write writer value)
+    (.flush ^java.io.Writer writer)))
+
+(defn- update-zip-json
+  [source target path update-json]
+  (rewrite-zip source target identity
+               (fn [name ^InputStream input output]
+                 (if (= path name)
+                   (write-json output (update-json (json/read (io/reader input :encoding "UTF-8"))))
+                   (.transferTo input output)))))
+
+(defn- get-import-error
+  [profile path]
+  (try
+    (import-files profile path)
+    nil
+    (catch clojure.lang.ExceptionInfo cause
+      (ex-data cause))))
 
 (defn- get-color-image
   [file-id]
@@ -194,17 +230,49 @@
         changed  (tmp/tempfile)]
     (try
       (save-image-color consumer image)
+      (save-image-catalog consumer image)
       (export-file profile [consumer] original)
       (rewrite-zip original changed
                    (fn [name]
                      (when-not (.startsWith ^String name "objects/") name)))
       (let [file-id (first (import-files profile changed))
+            file    (bfc/get-file th/*system* file-id :realize? true :read-only? true)
             image   (get-color-image file-id)
-            row     (th/db-get :file-media-object {:id (:id image)})]
+            row     (th/db-get :file-media-object {:id (:id image)})
+            entry   (get-in file [:data :media (:id image)])]
         (t/is (= file-id (:file-id row)))
         (t/is (= "image/png" (:mtype image)))
         (t/is (= 1 (:width image)))
-        (t/is (= 1 (:height image))))
+        (t/is (= 1 (:height image)))
+        (t/is (= 1 (:width (ctf/check-file-media entry))))
+        (t/is (= (:media-id row) (:media-id entry))))
+      (finally
+        (fs/delete original)
+        (fs/delete changed)))))
+
+(t/deftest v3-import-rejects-corrupted-object-metadata-before-recovering-a-missing-original
+  (let [profile    (th/create-profile* 1)
+        consumer   (create-file 1 profile)
+        image      (create-media consumer)
+        dest       (th/create-profile* 2)
+        original   (tmp/tempfile)
+        changed    (tmp/tempfile)
+        get-stream @#'v3/zip-entry-stream]
+    (try
+      (save-image-color consumer image)
+      (export-file profile [consumer] original)
+      (rewrite-zip original changed
+                   #(when-not (and (.startsWith ^String % "objects/") (.endsWith ^String % ".png")) %))
+      (with-redefs-fn {#'v3/zip-entry-stream
+                       (fn [zip ^ZipEntry entry]
+                         (let [input (get-stream zip entry)]
+                           (if (re-matches #"objects/[^/]+\.json" (.getName entry))
+                             (SequenceInputStream. input (ByteArrayInputStream. (byte-array [32])))
+                             input)))}
+        #(t/is (= :inconsistent-penpot-file (:code (get-import-error dest changed)))))
+      (t/is (empty? (th/db-query :file {:project-id (:default-project-id dest)})))
+      (t/is (= [(:id image)] (mapv :id (th/db-exec! ["SELECT id FROM file_media_object"]))))
+      (t/is (empty? (th/db-exec! ["SELECT file_id FROM file_library_rel"])))
       (finally
         (fs/delete original)
         (fs/delete changed)))))
@@ -230,7 +298,11 @@
                             row))
                         ids)]
         (t/is (= 3 (count (into #{} (map :id) refs))))
-        (t/is (= 1 (count (into #{} (map :media-id) refs)))))
+        (t/is (= 1 (count (into #{} (map :media-id) refs))))
+        (t/is (every? (fn [id]
+                        (empty? (get-in (bfc/get-file th/*system* id :realize? true :read-only? true)
+                                        [:data :media])))
+                      ids)))
       (finally
         (fs/delete path)))))
 
@@ -241,10 +313,7 @@
         first-zip (tmp/tempfile)
         next-zip  (tmp/tempfile)]
     (try
-      (db/tx-run! th/*system*
-                  (fn [cfg]
-                    (let [file (bfc/get-file cfg (:id consumer) :realize? true)]
-                      (bfc/update-file! cfg (assoc-in file [:data :media (:id image)] image)))))
+      (save-image-catalog consumer image)
       (export-file profile [consumer] first-zip)
       (let [id   (first (import-files profile first-zip))
             file (bfc/get-file th/*system* id :realize? true :read-only? true)]
@@ -257,10 +326,51 @@
         (t/is (= 1 (count items)))
         (t/is (= id (:file-id row)))
         (t/is (= (:media-id row) (:media-id entry)))
-        (t/is (= #{(:id row)} (set (keys items)))))
+        (t/is (= #{(:id row)} (set (keys items))))
+        (t/is (= (select-keys row [:name :width :height :mtype])
+                 (select-keys entry [:name :width :height :mtype])))
+        (t/is (= entry (ctf/check-file-media entry)))
+        (let [without (changes/process-changes (:data file) [{:type :del-media :id (:id entry)}])
+              undone  (changes/process-changes without [{:type :add-media :object entry}])]
+          (t/is (empty? (:media without)))
+          (t/is (= items (:media undone)))))
       (finally
         (fs/delete first-zip)
         (fs/delete next-zip)))))
+
+(t/deftest v3-rejects-a-catalog-with-a-non-uuid-entry
+  (let [profile  (th/create-profile* 1)
+        consumer (create-file 1 profile)
+        dest     (th/create-profile* 2)
+        original (tmp/tempfile)
+        changed  (tmp/tempfile)]
+    (try
+      (export-file profile [consumer] original)
+      (update-zip-json original changed (str "files/" (:id consumer) ".json")
+                       #(assoc % "mediaCatalog" ["not-a-media-id"]))
+      (t/is (= :validation (:type (get-import-error dest changed))))
+      (t/is (empty? (th/db-query :file {:project-id (:default-project-id dest)})))
+      (t/is (empty? (th/db-exec! ["SELECT id FROM file_media_object"])))
+      (finally
+        (fs/delete original)
+        (fs/delete changed)))))
+
+(t/deftest v3-accepts-a-catalog-with-a-missing-unused-original
+  (let [profile  (th/create-profile* 1)
+        consumer (create-file 1 profile)
+        original (tmp/tempfile)
+        changed  (tmp/tempfile)]
+    (try
+      (export-file profile [consumer] original)
+      (update-zip-json original changed (str "files/" (:id consumer) ".json")
+                       #(assoc % "mediaCatalog" [(str (uuid/next))]))
+      (let [id   (first (import-files profile changed))
+            file (bfc/get-file th/*system* id :realize? true :read-only? true)]
+        (t/is (empty? (get-in file [:data :media])))
+        (t/is (empty? (th/db-query :file-media-object {:file-id id}))))
+      (finally
+        (fs/delete original)
+        (fs/delete changed)))))
 
 (t/deftest storage-reference-colliding-with-file-id-uses-an-archive-alias
   (let [id     (uuid/next)

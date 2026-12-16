@@ -10,6 +10,7 @@
    [app.common.exceptions :as ex]
    [app.common.files.media-refs :as media]
    [app.common.time :as ct]
+   [app.common.types.file :as ctf]
    [app.common.uuid :as uuid]
    [app.db :as db]
    [app.features.deletion-model :as deletion-model]
@@ -107,71 +108,107 @@
     {:file (assoc file :data (media/relink-references data resolved substitutes))
      :rows (vals resolved)}))
 
-(defn- copy-image
-  [storage object path]
-  (with-open [^InputStream input (sto/get-object-data storage object {:include-deleted? true})
-              output (io/output-stream path)]
-    (let [size (:size object)
-          read (io/copy input output :size (inc size))]
-      (when-not (= size read)
+(def ^:dynamic ^:private *export-scratch* nil)
+
+(defn- cleanup-export
+  [primary paths]
+  (let [failure (reduce (fn [^Throwable failure path]
+                          (try
+                            (Files/deleteIfExists path)
+                            failure
+                            (catch Throwable cause
+                              (when (and failure (not (identical? failure cause)))
+                                (.addSuppressed failure cause))
+                              (or failure cause))))
+                        primary
+                        paths)]
+    (when (and failure (nil? primary))
+      (throw failure))))
+
+(defn with-export-scratch
+  "Own all staged files until the writer exits, independently of its
+   Storage reference state. Delete the files before their directory."
+  [f]
+  (binding [*export-scratch* (volatile! {:paths ()})]
+    (let [primary (volatile! nil)]
+      (try
+        (f)
+        (catch Throwable cause
+          (vreset! primary cause)
+          (throw cause))
+        (finally
+          (cleanup-export @primary (:paths @*export-scratch*)))))))
+
+(defn- create-export-scratch-file
+  []
+  (let [dir  (or (:dir @*export-scratch*)
+                 (let [root (fs/create-dir tmp/default-tmp-dir)
+                       dir  (Files/createTempDirectory root "penpot.binfile.media."
+                                                       (fs/make-permissions "rwx------"))]
+                   (vswap! *export-scratch* #(-> % (assoc :dir dir) (update :paths conj dir)))
+                   dir))
+        path (Files/createTempFile dir "image." ".tmp" (fs/make-permissions "rw-------"))]
+    (vswap! *export-scratch* update :paths conj path)
+    path))
+
+(defn- get-export-image-input
+  ^InputStream [storage object]
+  (try
+    (or (sto/get-object-data storage object {:include-deleted? true})
         (ex/raise :type :internal
-                  :code :storage-object-size-mismatch
-                  :hint "unable to read a complete export image"))
-      path)))
+                  :code :export-image-stream-unavailable
+                  :hint "unable to open an export image stream"))
+    (catch NoSuchFileException cause
+      (when (or (not (contains? #{:fs :assets-fs} (:backend object)))
+                (sto/readable-object? storage object))
+        (throw cause)))
+    (catch clojure.lang.ExceptionInfo cause
+      (case (:code (ex-data cause))
+        :object-not-found nil
+        :filesystem-object-does-not-exists
+        (when (sto/readable-object? storage object)
+          (throw cause))
+        (throw cause)))))
 
 (defn- stage-image
-  [storage object]
-  (let [path (tmp/temp-path :prefix "penpot.binfile.media.")
-        keep (volatile! false)]
-    (Files/createFile path (fs/make-permissions "rw-------"))
-    (try
-      (let [path (copy-image storage object path)]
-        (vreset! keep true)
-        {:path path :size (:size object) :metadata (meta object)})
-      (catch NoSuchFileException cause
-        (when (sto/readable-object? storage object)
-          (throw cause)))
-      (catch clojure.lang.ExceptionInfo cause
-        (case (:code (ex-data cause))
-          :object-not-found nil
-          :filesystem-object-does-not-exists
-          (when (sto/readable-object? storage object)
-            (throw cause))
-          (throw cause)))
-      (finally
-        (when-not @keep
-          (Files/deleteIfExists path))))))
+  [storage {:keys [id size] :as object}]
+  (or (get-in @bfc/*state* [:export-media-sources id])
+      (let [path (create-export-scratch-file)]
+        ;; Classify absence only while opening the Storage stream, never
+        ;; while copying bytes, writing the scratch file or closing streams.
+        (when-let [input (get-export-image-input storage object)]
+          (with-open [^InputStream input input
+                      output (io/output-stream path)]
+            (when-not (= size (io/copy input output :size (inc size)))
+              (ex/raise :type :internal
+                        :code :storage-object-size-mismatch
+                        :hint "unable to read a complete export image")))
+          (let [staged {:path path :size size :metadata (meta object)}]
+            (vswap! bfc/*state* assoc-in [:export-media-sources id] staged)
+            staged)))))
+
+(defn- stage-export-reference
+  [storage source-id]
+  (let [bucket (:media bfc/storage-bucket-by-kind)]
+    (when-let [{:keys [original twin]} (bfc/get-storage-reference-candidates storage source-id bucket)]
+      (when-let [[object staged] (or (when twin
+                                       (when-let [staged (stage-image storage twin)]
+                                         [twin staged]))
+                                     (when-let [staged (stage-image storage original)]
+                                       [original staged]))]
+        (let [wire-id (bfc/emit-storage-selection original object bucket)]
+          (vswap! bfc/*state* assoc-in [:export-media-objects wire-id]
+                  (assoc-in staged [:metadata :bucket] bucket))
+          wire-id)))))
 
 (defn- resolve-export-image
   [storage source-id]
   (when source-id
-    (let [state bfc/*state*]
-      (if-let [known (find (:export-media-storage @state) source-id)]
-        (val known)
-        (let [trial    (volatile! @state)
-              id       (try
-                         (binding [bfc/*state* trial]
-                           (bfc/resolve-storage-reference storage source-id
-                                                          (:media bfc/storage-bucket-by-kind)))
-                         (catch clojure.lang.ExceptionInfo cause
-                           (when-not (= :storage-object-not-found (:code (ex-data cause)))
-                             (throw cause))))
-              alias    (get-in @trial [:storage-aliases id])
-              physical (when id (or (:source-id alias) id))
-              staged   (when physical
-                         (or (get-in @state [:export-media-sources physical])
-                             (when-let [object (sto/get-object storage physical {:include-deleted? true})]
-                               (stage-image storage object))))]
-          (when staged
-            (vreset! state
-                     (-> @trial
-                         (assoc-in [:export-media-sources physical] staged)
-                         (assoc-in [:export-media-objects id]
-                                   (cond-> staged
-                                     alias (assoc-in [:metadata :bucket] (:bucket alias)))))))
-          (vswap! state assoc-in [:export-media-storage source-id] (when staged id))
-          (when staged
-            id))))))
+    (if-let [known (find (:export-media-storage @bfc/*state*) source-id)]
+      (val known)
+      (let [wire-id (stage-export-reference storage source-id)]
+        (vswap! bfc/*state* assoc-in [:export-media-storage source-id] wire-id)
+        wire-id))))
 
 (defn- get-export-substitute
   []
@@ -227,47 +264,48 @@
     path (io/input-stream path)
     :else (sto/get-object-data storage object {:include-deleted? true})))
 
-(defn cleanup-export
-  []
-  (doseq [{:keys [path]} (vals (:export-media-sources @bfc/*state*))]
-    (Files/deleteIfExists path)))
-
 (defn- merge-candidates
   [left right]
-  (let [identity-keys [:media-id :mtype :width :height]]
-    (cond
-      (nil? left)
-      right
+  (cond
+    (nil? left)
+    right
 
-      (or (= left ::ambiguous)
-          (not= (select-keys left identity-keys) (select-keys right identity-keys)))
-      ::ambiguous
+    (or (= left ::ambiguous) (not= (:original left) (:original right)))
+    ::ambiguous
 
-      :else
-      (cond-> left
-        (not= (:thumbnail-id left) (:thumbnail-id right)) (dissoc :thumbnail-id)
-        (not= (:name left) (:name right)) (assoc :name (:name media/substitute-media))))))
+    (= (:thumbnail left) (:thumbnail right))
+    left
+
+    :else
+    (-> left
+        (dissoc :thumbnail)
+        (update :row dissoc :thumbnail-id))))
 
 (defn index-import-rows
-  "Index validated package records whose original bytes were materialized.
-   A destination Storage ID identifies verified content in the media bucket."
-  [cache]
+  "Index records with verified, materialized originals. Compare package
+   objects, not their destination Storage IDs or media row descriptors."
+  [cache originals]
   (let [bucket (:media bfc/storage-bucket-by-kind)]
-    (reduce-kv
-     (fn [index file-id {:keys [media]}]
+    (reduce
+     (fn [index [file-id {:keys [media]}]]
        (reduce (fn [index {:keys [id media-id thumbnail-id] :as row}]
-                 (if-let [media-id (bfc/lookup-storage-id media-id bucket)]
-                   (let [row (-> (select-keys row [:name :width :height :mtype :is-local])
-                                 (assoc :media-id media-id
-                                        :thumbnail-id (bfc/lookup-storage-id thumbnail-id bucket)))]
+                 (if-let [original (get originals media-id)]
+                   (let [thumbnail (bfc/lookup-storage-id thumbnail-id bucket)
+                         row       (cond-> (select-keys row [:name :width :height :mtype :is-local])
+                                     :always (assoc :media-id (bfc/lookup-storage-id media-id bucket))
+                                     thumbnail (assoc :thumbnail-id thumbnail))]
                      (-> index
-                         (update-in [:local file-id id] merge-candidates row)
-                         (update-in [:fallback id] merge-candidates row)))
+                         (assoc-in [:local file-id id] row)
+                         (update-in [:fallback id] merge-candidates
+                                    {:original original
+                                     :thumbnail (when thumbnail thumbnail-id)
+                                     :row row})))
                    index))
                index
                media))
      {}
-     cache)))
+     ;; Stable donor metadata, independent of the order of files in the ZIP.
+     (sort-by key cache))))
 
 (defn- get-import-substitute
   [{:keys [::bfc/timestamp] :as cfg}]
@@ -285,14 +323,14 @@
 (defn prepare-import
   "Resolve one v3 consumer against accepted archive records, never against
    existing file media in the destination instance."
-  [cfg {:keys [local fallback]} source-file-id {:keys [id data] :as file}]
-  (let [{:keys [images catalog]} (media/get-reference-ids data)
+  [cfg {:keys [local fallback]} source-file-id {:keys [id data] :as file} catalog]
+  (let [images      (:images (media/get-reference-ids data))
         own         (get local source-file-id)
         ids         (into (into images catalog) (keys own))
         resolved    (into {}
                           (keep (fn [source-id]
-                                  (let [row (or (get own source-id) (get fallback source-id))]
-                                    (when (map? row)
+                                  (let [row (or (get own source-id) (get-in fallback [source-id :row]))]
+                                    (when row
                                       [source-id row]))))
                           ids)
         substitutes (into #{} (remove #(contains? resolved %)) images)
@@ -305,6 +343,13 @@
         rows        (into {}
                           (map (fn [[source-id row]]
                                  [source-id (assoc row :id (uuid/next) :file-id id :created-at timestamp)]))
-                          resolved)]
-    {:file (assoc file :data (media/relink-references data rows substitutes))
+                          resolved)
+        entries     (into {}
+                          (keep (fn [source-id]
+                                  (when-let [row (get rows source-id)]
+                                    [(:id row) (ctf/check-file-media row)])))
+                          catalog)
+        data        (cond-> (media/relink-references data rows substitutes)
+                      (seq entries) (assoc :media entries))]
+    {:file (assoc file :data data)
      :rows (vals rows)}))

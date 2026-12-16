@@ -336,20 +336,19 @@
   [{:keys [::output] :as options}]
   (write-header! output :v1)
   (binding [bfc/*state* (volatile! (bfc/initial-state))]
-    (try
-      (pu/with-open [output (zstd-output-stream output :level 12)
-                     output (io/data-output-stream output)]
-        (run! (fn [section]
-                (l/dbg :hint "write section" :section section ::l/sync? true)
-                (write-label! output section)
-                (let [options (-> options
-                                  (assoc ::output output)
-                                  (assoc ::section section))]
-                  (binding [bfc/*options* options]
-                    (write-section options))))
-              [:v1/metadata :v1/files :v1/rels :v1/sobjects]))
-      (finally
-        (bfmedia/cleanup-export)))))
+    (bfmedia/with-export-scratch
+      (fn []
+        (pu/with-open [output (zstd-output-stream output :level 12)
+                       output (io/data-output-stream output)]
+          (run! (fn [section]
+                  (l/dbg :hint "write section" :section section ::l/sync? true)
+                  (write-label! output section)
+                  (let [options (-> options
+                                    (assoc ::output output)
+                                    (assoc ::section section))]
+                    (binding [bfc/*options* options]
+                      (write-section options))))
+                [:v1/metadata :v1/files :v1/rels :v1/sobjects]))))))
 
 (defmethod write-section :v1/metadata
   [{:keys [::output ::bfc/file-ids ::bfc/include-libraries] :as cfg}]

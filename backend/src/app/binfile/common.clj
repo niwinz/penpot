@@ -12,6 +12,7 @@
    [app.common.exceptions :as ex]
    [app.common.features :as cfeat]
    [app.common.files.helpers :as cfh]
+   [app.common.files.media-refs :as mrefs]
    [app.common.files.migrations :as fmg]
    [app.common.files.tokens :as cfo]
    [app.common.files.validate :as fval]
@@ -223,13 +224,49 @@
       id)))
 
 (defn- emit-storage-reference
-  [id bucket]
-  (let [alias (when (contains? (:reserved-wire-ids @*state*) id)
-                (new-archive-id))]
+  [id bucket force-alias]
+  (let [alias   (when (or force-alias (contains? (:reserved-wire-ids @*state*) id))
+                  (new-archive-id))
+        wire-id (or alias id)]
     (when alias
       (register-storage-alias alias id bucket))
-    (vswap! *state* update :storage-objects conj (or alias id))
-    (or alias id)))
+    (vswap! *state* update :storage-objects conj wire-id)
+    wire-id))
+
+(defn get-storage-reference-candidates
+  "Get the original object and, if its bucket differs, a readable equivalent.
+   Do not reserve wire IDs or register objects before a writer selects one."
+  [storage id bucket]
+  (when-let [original (sto/get-object storage id {:include-deleted? true})]
+    {:original original
+     :twin (when-not (= bucket (:bucket (meta original)))
+             (let [candidate (sto/get-object-by-hash storage {:hash (:hash (meta original))
+                                                              :bucket bucket
+                                                              :backend (:backend original)})]
+               (when (and candidate (sto/readable-object? storage candidate))
+                 candidate)))}))
+
+(defn emit-storage-selection
+  "Register the selected physical object under the required wire bucket."
+  [original object bucket]
+  (let [id             (:id object)
+        alias-required (not= bucket (:bucket (meta object)))
+        wire-id        (emit-storage-reference id bucket alias-required)]
+    (cond
+      (not= (:id original) id)
+      (l/warn :hint "storage object with unexpected bucket; using the alive object with the same content"
+              :storage-object-id (str (:id original))
+              :bucket bucket
+              :replacement-id (str id)
+              ::l/sync? true)
+
+      alias-required
+      (l/warn :hint "storage object with unexpected bucket; emitting a copy with the required bucket"
+              :storage-object-id (str id)
+              :bucket bucket
+              :copy-id (str wire-id)
+              ::l/sync? true))
+    wire-id))
 
 (defn resolve-storage-reference
   "Export side. Return the object id to use for a reference that requires
@@ -247,44 +284,15 @@
   [storage id bucket]
   (when id
     (or (get-in @*state* [:storage-reference-index [id bucket]])
-        (let [object (sto/get-object storage id {:include-deleted? true})
-              resolved
-              (cond
-                (nil? object)
-                (ex/raise :type :internal
-                          :code :storage-object-not-found
-                          :hint "the file references a storage object that can not be read"
-                          :storage-object-id (str id)
-                          :bucket bucket)
-
-                (= bucket (:bucket (meta object)))
-                (emit-storage-reference id bucket)
-
-                :else
-                (if-let [twin (some->> {:hash (:hash (meta object))
-                                        :bucket bucket
-                                        :backend (:backend object)}
-                                       (sto/get-object-by-hash storage)
-                                       (#(when (sto/readable-object? storage %) %)))]
-                  (do
-                    (l/warn :hint "storage object with unexpected bucket; using the alive object with the same content"
-                            :storage-object-id (str id)
-                            :bucket bucket
-                            :replacement-id (str (:id twin))
-                            ::l/sync? true)
-                    (emit-storage-reference (:id twin) bucket))
-
-                  (let [alias-id (new-archive-id)]
-                    (l/warn :hint "storage object with unexpected bucket; emitting a copy with the required bucket"
-                            :storage-object-id (str id)
-                            :bucket bucket
-                            :copy-id (str alias-id)
-                            ::l/sync? true)
-                    (register-storage-alias alias-id id bucket)
-                    (vswap! *state* update :storage-objects conj alias-id)
-                    alias-id)))]
-          (vswap! *state* assoc-in [:storage-reference-index [id bucket]] resolved)
-          resolved))))
+        (if-let [{:keys [original twin]} (get-storage-reference-candidates storage id bucket)]
+          (let [resolved (emit-storage-selection original (or twin original) bucket)]
+            (vswap! *state* assoc-in [:storage-reference-index [id bucket]] resolved)
+            resolved)
+          (ex/raise :type :internal
+                    :code :storage-object-not-found
+                    :hint "the file references a storage object that can not be read"
+                    :storage-object-id (str id)
+                    :bucket bucket)))))
 
 (defn resolve-storage-references
   "Export side. Return `rows` with every storage reference of `kind`
@@ -1118,6 +1126,14 @@
     (check-import-team team-id (:team-id project))
     (db/exec-one! cfg ["SET CONSTRAINTS ALL DEFERRED"])))
 
+(defn- normalize-image-ids
+  [data]
+  (mrefs/map-references data
+                        (fn [{:keys [id] :as image}]
+                          (if-let [uuid (when (string? id) (mrefs/parse-id id))]
+                            (assoc image :id uuid)
+                            image))))
+
 (defn process-file
   "Relink file and library references. With `media-local`, callers resolve
    image references separately from the global import index."
@@ -1140,6 +1156,8 @@
                                     (update :media relink-media)
                                     (update :colors relink-colors)))
                               (d/without-nils))))
+          ;; Legacy fill cleanup validates image IDs after unwrapping fills.
+          (cond-> media-local (update :data normalize-image-ids))
           (fmg/migrate-file libs)
 
           ;; NOTE: this is necessary because when we just creating a new
