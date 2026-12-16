@@ -17,3 +17,4 @@ not grow with procedures that nobody will run again.
 | [Upgrade and compact the `file` table](2.20.1-file-table.md) | 2.20.1 |
 | [Check file history and replace the snapshot quota index](file-change-kind.md) | 2.21.0 |
 | [P7 partial upgrade and separate combined rollout requirements](2.21.0-unified.md) | 2.21.0 (in progress) |
+| [Inventory and repair historical file media ownership](file-media-ownership-repair.md) | 2.20.x and 2.21.0 |
