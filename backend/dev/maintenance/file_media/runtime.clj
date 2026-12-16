@@ -7,11 +7,11 @@
 (ns maintenance.file-media.runtime
   (:require
    [app.common.data :as d]
-   [app.config :as cf]
    [app.db :as db]
    [app.main :as main]
    [app.migrations :as migrations]
    [app.storage :as sto]
+   [clojure.string :as str]
    [integrant.core :as ig]
    [maintenance.file-media.source :as src])
   (:import
@@ -29,10 +29,16 @@
   (let [n (parse-long value)]
     (if (and n (<= 1 n maximum)) n (src/fail :invalid-numeric-option))))
 
+(defn- parse-run-name
+  [value]
+  (if (and (<= (count value) 128)
+           (not (str/blank? value))
+           (not (re-find #"\p{Cc}" value)))
+    value
+    (src/fail :invalid-run-name)))
+
 (def common-options
-  {"--expect-target" [:expected-target identity]
-   "--expect-version" [:expected-version identity]
-   "--run-id" [:run-id parse-id]
+  {"--run" [:run-id parse-run-name]
    "--max-payload-mib" [:max-payload-mib (partial positive-int 512)]})
 
 (defn parse-options
@@ -130,23 +136,19 @@
               "2.21" 'maintenance.file-media.compat-221/adapter))))
 
 (defn get-context
-  [cfg {:keys [expected-target expected-version max-payload-mib]} writable?]
+  [cfg {:keys [max-payload-mib]} writable?]
   (let [{:keys [target read-only]}
         (db/exec-one! cfg ["SELECT current_database() || '@' || COALESCE(host(inet_server_addr()), 'local')
                                   || ':' || current_setting('port') AS target,
                                   pg_is_in_recovery() OR current_setting('transaction_read_only') = 'on'
-                                    AS read_only"])
-        {:keys [full main]} cf/version]
-    (when-not (and (some? expected-target) (= expected-target target))
-      (src/fail :unexpected-database-target))
-    (when-not (and (some? expected-version) (= expected-version full))
-      (src/fail :unexpected-backend-version))
+                                    AS read_only"])]
     (when (and writable? read-only)
       (src/fail :database-read-only))
     (let [layout (get-layout cfg)]
-      (when-not (or (= main layout)
-                    (and (= full "develop") (= layout "2.21")))
-        (src/fail :backend-schema-version-mismatch))
+      (when-not (case layout
+                  "2.20" (requiring-resolve 'app.util.pointer-map/*legacy-file-id*)
+                  "2.21" (requiring-resolve 'app.features.fdata/encode-file-data))
+        (src/fail :backend-schema-incompatible))
       (when (:pending
              (db/exec-one! cfg ["SELECT EXISTS (SELECT 1 FROM unnest(?::text[]) AS required(step)
                                                   WHERE NOT EXISTS (
@@ -155,7 +157,7 @@
                                     AS pending"
                                 (db/create-array (::db/conn cfg) "text" (mapv :name migrations/migrations))]))
         (src/fail :backend-schema-migrations-pending))
-      {:target target :version full :adapter (get-adapter layout)
+      {:target target :adapter (get-adapter layout)
        :max-payload-bytes (* (or max-payload-mib 128) 1024 1024)})))
 
 (defmethod ig/init-key ::pool
@@ -167,11 +169,36 @@
   [_ pool]
   (.close ^java.lang.AutoCloseable pool))
 
+(defn- confirm-write
+  [{:keys [target]} operation {:keys [run-id init] :as options}]
+  (binding [*out* *err*]
+    (println "Database:" target)
+    (println "Run:" (pr-str run-id))
+    (if (= operation :inventory)
+      (do
+        (println "Inventory main designs and retained snapshots; write only to the operational table.")
+        (when init (println "Create the operational table if absent."))
+        (prn (if-let [bounds (not-empty (select-keys options [:lower-file-id :upper-file-id]))]
+               bounds
+               {:scope :all-files})))
+      (do
+        (println "Repair selected designs and snapshots, and update the operational table.")
+        (prn (merge {:concurrency 1
+                     :scope (cond (:id options) :one-target
+                                  (:type options) :target-type
+                                  :else :all-inventoried-targets)}
+                    (select-keys options [:type :file-id :id :blank-storage-id :concurrency :retry-failed])))))
+    (print "Type yes to continue: ")
+    (flush))
+  (when-not (= "yes" (read-line))
+    (src/fail :write-not-confirmed)))
+
 (defn run
-  [options writable? f]
-  (when-not (and (:expected-target options) (:expected-version options) (:run-id options))
+  [options operation f]
+  (when-not (:run-id options)
     (src/fail :missing-required-options))
-  (let [base   main/system-config
+  (let [writable? (or (= operation :inventory) (:apply options))
+        base   main/system-config
         pool   (-> (::db/pool base)
                    (assoc ::db/name :file-media-maintenance
                           ::db/min-size 0
@@ -188,7 +215,8 @@
                                 (fn [tx]
                                   (bound-transaction tx)
                                   (get-context tx options writable?)))]
-        (f (merge cfg context) options))
+        (when writable? (confirm-write context operation options))
+        (assoc (f (merge cfg context) options) :target (:target context)))
       (finally
         (ig/halt! system)))))
 

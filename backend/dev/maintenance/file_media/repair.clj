@@ -15,9 +15,10 @@
    (java.util.concurrent Callable ExecutorCompletionService Executors Future)))
 
 (def ^:private usage
-  "Inspect a media repair run (default), or execute it with --apply --blank-storage-id UUID.
-   Required: --expect-target DB@IP:PORT --expect-version VERSION --run-id UUID
-   Optional: --type file|snapshot [--file-id UUID --id UUID] --concurrency N --retry-failed --max-payload-mib N")
+  "Inspect a media repair run, or use --apply --blank-storage-id UUID and confirm to repair it.
+   Required: --run NAME
+   Optional: --type file|snapshot --id UUID [--file-id UUID for a snapshot]
+             --concurrency N --retry-failed --max-payload-mib N")
 
 (defn- repair-target
   [{:keys [adapter] :as cfg} {:keys [type file-id] :as target} blank]
@@ -105,7 +106,7 @@
   (db/tx-run! cfg
               (fn [tx]
                 (inspect-run tx options false)
-                (assoc (work/summarize tx options) :run-id run-id :apply (boolean apply)))))
+                (assoc (work/summarize tx options) :run run-id :apply (boolean apply)))))
 
 (defn- parse-type
   [value]
@@ -126,13 +127,15 @@
          args)]
     (when (and apply (nil? blank-storage-id))
       (src/fail :missing-blank-storage-id))
-    (when (or (and (or id file-id) (not (and type id file-id)))
-              (and (= "file" type) (not= id file-id)))
+    (when (or (and (or id file-id) (not (and type id)))
+              (and (= "snapshot" type) id (nil? file-id))
+              (and (= "file" type) file-id (not= id file-id)))
       (src/fail :invalid-target-selection))
-    options))
+    (cond-> options
+      (and (= "file" type) id) (assoc :file-id id))))
 
 (defn -main
   [& args]
   (rt/dispatch usage args
                #(let [opts (get-options args)]
-                  (rt/run opts (:apply opts) repair))))
+                  (rt/run opts :repair repair))))

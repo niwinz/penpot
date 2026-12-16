@@ -10,6 +10,8 @@ Each procedure lives here while the operation is alive. When the operation is
 done, the file is either deleted or marked as historical, so the folder does
 not grow with procedures that nobody will run again.
 
+Prefix new runbook filenames with the target release version, even if the procedure starts on an earlier release.
+
 | Procedure | Version |
 |---|---|
 | [Migrate legacy file payloads to `file_data`](2.19.0-migrate-legacy-file-data.md) | 2.19.0 |
@@ -17,4 +19,4 @@ not grow with procedures that nobody will run again.
 | [Upgrade and compact the `file` table](2.20.1-file-table.md) | 2.20.1 |
 | [Check file history and replace the snapshot quota index](file-change-kind.md) | 2.21.0 |
 | [P7 partial upgrade and separate combined rollout requirements](2.21.0-unified.md) | 2.21.0 (in progress) |
-| [Inventory and repair historical file media ownership](file-media-ownership-repair.md) | 2.20.x and 2.21.0 |
+| [Inventory and repair historical file media ownership](2.21.0-file-media-ownership-repair.md) | 2.21.0 |

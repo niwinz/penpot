@@ -14,7 +14,7 @@
   (db/exec! cfg ["CREATE SCHEMA IF NOT EXISTS penpot_ops"])
   (db/exec! cfg
             ["CREATE UNLOGGED TABLE IF NOT EXISTS penpot_ops.file_media_repair_work (
-                run_id uuid NOT NULL, type text NOT NULL, file_id uuid NOT NULL, id uuid NOT NULL,
+                run_id text NOT NULL, type text NOT NULL, file_id uuid NOT NULL, id uuid NOT NULL,
                 status text NOT NULL, updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
                 attempts integer NOT NULL DEFAULT 0, last_error_code text, next_attempt_at timestamptz,
                 result text, foreign_media_ids uuid[], missing_media_ids uuid[],
@@ -22,7 +22,7 @@
                 scan_type text, cursor_file_id uuid, cursor_id uuid, scanned bigint NOT NULL DEFAULT 0,
                 blank_storage_id uuid, max_payload_bytes integer,
                 PRIMARY KEY (run_id, type, file_id, id),
-                CHECK ((type = 'run' AND file_id = run_id AND id = run_id
+                CHECK ((type = 'run' AND file_id = '00000000-0000-0000-0000-000000000000' AND id = file_id
                           AND status IN ('scanning','ready'))
                        OR (type IN ('file','snapshot') AND status IN ('pending','done','skipped','failed')
                           AND (type <> 'file' OR id = file_id)))
@@ -34,17 +34,21 @@
 
 (defn check-table
   [cfg]
-  (let [row (db/exec-one! cfg ["SELECT relpersistence::text AS persistence FROM pg_class
-                              WHERE oid = to_regclass('penpot_ops.file_media_repair_work')"])]
-    (when-not (= "u" (:persistence row))
+  (let [{:keys [persistence named-run]}
+        (db/exec-one! cfg ["SELECT relpersistence::text AS persistence,
+                                    EXISTS (SELECT 1 FROM pg_attribute
+                                             WHERE attrelid = pg_class.oid AND attname = 'run_id'
+                                               AND atttypid = 'text'::regtype AND NOT attisdropped) AS named_run
+                               FROM pg_class WHERE oid = to_regclass('penpot_ops.file_media_repair_work')"])]
+    (when-not (and (= "u" persistence) named-run)
       (src/fail :missing-or-incompatible-work-table))))
 
 (defn get-run
   [cfg run-id lock?]
   (or (db/exec-one! cfg [(str "SELECT * FROM penpot_ops.file_media_repair_work
-                               WHERE run_id = ? AND type = 'run' AND file_id = ? AND id = ?"
+                               WHERE run_id = ? AND type = 'run'"
                               (when lock? " FOR UPDATE NOWAIT"))
-                         run-id run-id run-id])
+                         run-id])
       (src/fail :unknown-or-lost-run)))
 
 (defn verify-run
@@ -66,10 +70,11 @@
             ["INSERT INTO penpot_ops.file_media_repair_work
                 (run_id, type, file_id, id, status, layout, target, lower_file_id, upper_file_id,
                  scan_max_file_id, scan_type, max_payload_bytes)
-              VALUES (?, 'run', ?, ?, 'scanning', ?, ?, ?, ?,
+              VALUES (?, 'run', '00000000-0000-0000-0000-000000000000',
+                      '00000000-0000-0000-0000-000000000000', 'scanning', ?, ?, ?, ?,
                       (SELECT id FROM public.file ORDER BY id DESC LIMIT 1), 'file', ?)
               ON CONFLICT (run_id, type, file_id, id) DO NOTHING"
-             run-id run-id run-id (:layout adapter) target lower-file-id upper-file-id max-payload-bytes])
+             run-id (:layout adapter) target lower-file-id upper-file-id max-payload-bytes])
   (let [row (verify-run cfg (get-run cfg run-id true))]
     (when-not (= [lower-file-id upper-file-id] ((juxt :lower-file-id :upper-file-id) row))
       (src/fail :inventory-range-mismatch))))
@@ -92,8 +97,8 @@
   (db/exec! cfg ["UPDATE penpot_ops.file_media_repair_work
                     SET scan_type = ?, cursor_file_id = ?, cursor_id = ?, scanned = scanned + ?,
                         updated_at = clock_timestamp(), status = ?
-                  WHERE run_id = ? AND type = 'run' AND file_id = ? AND id = ?"
-                 type file-id id scanned (if type "scanning" "ready") run-id run-id run-id]))
+                  WHERE run_id = ? AND type = 'run'"
+                 type file-id id scanned (if type "scanning" "ready") run-id]))
 
 (defn bind-blank
   [cfg {:keys [run-id blank-storage-id]} run]
@@ -101,8 +106,8 @@
     (src/fail :blank-storage-id-changed))
   (when-not (:blank-storage-id run)
     (db/exec! cfg ["UPDATE penpot_ops.file_media_repair_work SET blank_storage_id = ?
-                    WHERE run_id = ? AND type = 'run' AND file_id = ? AND id = ?"
-                   blank-storage-id run-id run-id run-id])))
+                    WHERE run_id = ? AND type = 'run'"
+                   blank-storage-id run-id])))
 
 (defn- selection
   [{:keys [run-id type file-id id]}]

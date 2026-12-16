@@ -51,7 +51,7 @@
         blank    (put-png)
         foreign  (th/create-file-media-object* {:file-id (:id source) :media-id (:id (put-png))
                                                 :width 1 :height 1 :mtype "image/png"})
-        opts     {:run-id (uuid/next) :init true :page-size 1 :blank-storage-id (:id blank)}
+        opts     {:run-id (str "fixture-" (uuid/next)) :init true :page-size 1 :blank-storage-id (:id blank)}
         cfg      (assoc th/*system* :adapter compat/adapter :target "test"
                         :max-payload-bytes (* 8 1024 1024))]
     (th/create-file-media-object* {:file-id (:id source) :media-id (:id blank)
@@ -127,7 +127,7 @@
         (t/is (= 1 (:done (repair/repair cfg (assoc opts :apply true)))))
         (t/is (= file (get-file cfg target)))
         (t/is (= 1 (:attempts (get-job cfg opts "file" target))))
-        (t/is (= 0 (:pending (inv/inventory cfg (assoc opts :run-id (uuid/next))))))))))
+        (t/is (= 0 (:pending (inv/inventory cfg (assoc opts :run-id (str "verify-" (uuid/next)))))))))))
 
 (t/deftest repairs-snapshot-without-changing-main-or-other-snapshots
   (let [{:keys [cfg opts foreign target]} (make-fixture)
@@ -327,12 +327,53 @@
         (db/run! th/*system*
                  #(db/exec-one! % ["SELECT current_database() || '@' || host(inet_server_addr())
                                             || ':' || current_setting('port') AS target"]))
-        options {:run-id (uuid/next) :expected-target target :expected-version (:full cf/version)}]
-    (rt/run options false
-            (fn [cfg _]
-              (t/is (= target (:target cfg)))
-              (t/is (= "2.21" (get-in cfg [:adapter :layout])))
-              (t/is (not (contains? cfg :app.migrations/migrations)))))
-    (t/is (thrown-with-msg? clojure.lang.ExceptionInfo #"unexpected-database-target"
-                            (rt/run (assoc options :expected-target "wrong-target") true
-                                    (fn [& _] (t/is false "must reject before running repairs")))))))
+        options {:run-id "inspect"}]
+    (with-in-str ""
+      (let [result (rt/run options :repair
+                           (fn [cfg _]
+                             (t/is (= "2.21" (get-in cfg [:adapter :layout])))
+                             (t/is (not (contains? cfg :app.migrations/migrations)))
+                             {:inspected true}))]
+        (t/is (= {:target target :inspected true} result))))))
+
+(t/deftest inventory-waits-for-confirmation-before-writing-the-queue
+  (let [opts {:run-id (str "cancel " (uuid/next)) :init true}
+        out  (java.io.StringWriter.)]
+    (binding [*err* out]
+      (with-in-str ""
+        (t/is (thrown-with-msg? clojure.lang.ExceptionInfo #"write-not-confirmed"
+                                (rt/run opts :inventory inv/inventory)))))
+    (t/is (re-find #"Database: .+\nRun: \"cancel " (str out)))
+    (t/is (re-find #"write only to the operational table" (str out)))
+    (t/is (thrown-with-msg? clojure.lang.ExceptionInfo #"unknown-or-lost-run"
+                            (db/run! th/*system*
+                                     #(do (work/init %)
+                                          (work/get-run % (:run-id opts) false)))))))
+
+(t/deftest confirmed-inventory-stores-a-text-run-name
+  (let [run (str "pilot group " (uuid/next))]
+    (binding [*err* (java.io.StringWriter.)]
+      (with-in-str "yes\n"
+        (t/is (= run (:run (rt/run {:run-id run :init true} :inventory inv/inventory))))))
+    (t/is (= run (:run-id (db/run! th/*system* #(work/get-run % run false)))))))
+
+(t/deftest repair-apply-refuses-a-negative-answer-before-writing
+  (let [called (atom false)
+        out    (java.io.StringWriter.)]
+    (binding [*err* out]
+      (with-in-str "no\n"
+        (t/is (thrown-with-msg? clojure.lang.ExceptionInfo #"write-not-confirmed"
+                                (rt/run {:run-id "pilot" :apply true :type "file"} :repair
+                                        (fn [& _] (reset! called true)))))))
+    (t/is (false? @called))
+    (t/is (re-find #"Repair selected designs and snapshots" (str out)))))
+
+(t/deftest targets-a-file-without-a-redundant-file-id
+  (let [id (uuid/next)]
+    (t/is (= {:run-id "pilot" :type "file" :id id :file-id id}
+             (#'repair/get-options ["--run" "pilot" "--type" "file" "--id" (str id)])))))
+
+(t/deftest requires-the-file-id-to-target-a-snapshot
+  (t/is (thrown-with-msg? clojure.lang.ExceptionInfo #"invalid-target-selection"
+                          (#'repair/get-options ["--run" "pilot" "--type" "snapshot"
+                                                 "--id" (str (uuid/next))]))))

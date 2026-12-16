@@ -12,7 +12,7 @@
    [maintenance.file-media.work :as work]))
 
 (def ^:private usage
-  "Inventory file and snapshot media. Required: --expect-target DB@IP:PORT --expect-version VERSION --run-id UUID
+  "Inventory file and snapshot media after confirmation. Required: --run NAME
    Optional: --init --lower-file-id UUID --upper-file-id UUID --page-size N --max-payload-mib N")
 
 (defn- get-page
@@ -86,7 +86,7 @@
                 (let [run    (work/get-run tx run-id false)
                       counts (work/summarize tx {:run-id run-id})]
                   (-> counts
-                      (assoc :run-id run-id :scanned (:scanned run)
+                      (assoc :run run-id :scanned (:scanned run)
                              :incomplete (pos? (:failed counts))))))))
 
 (defn -main
@@ -99,4 +99,4 @@
                                     "--upper-file-id" [:upper-file-id rt/parse-id]
                                     "--page-size" [:page-size (partial rt/positive-int 1000)]})
                             args)]
-                  (rt/run opts true inventory))))
+                  (rt/run opts :inventory inventory))))
