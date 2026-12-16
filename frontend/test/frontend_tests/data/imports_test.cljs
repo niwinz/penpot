@@ -138,6 +138,36 @@
                   (ex-info "auth" {:type :authentication
                                    :code :authentication-required})))))
 
+(t/deftest a-v1-validation-error-does-not-prove-an-export-was-rejected
+  (t/is (false? (dj/definitive-creation-error? :export
+                  (ex-info "rejected" {:type :validation :code :binfile-v1-disabled})))))
+
+(t/deftest a-non-validation-v1-error-does-not-prove-an-import-was-rejected
+  (t/is (false? (dj/definitive-creation-error? :import
+                  (ex-info "lost response" {:type :network :code :binfile-v1-disabled})))))
+
+(t/deftest ^:async a-v1-creation-rejection-settles-without-a-job
+  (let [target (assoc (entry :name "Legacy.penpot" :type :binfile-v1) :blob #js {})
+        phases (atom [])
+        jobs   (atom [])
+        seen   (atom [])]
+    (await
+     (mock/with-mocks*
+       {uploads/upload-blob-chunked (upload-stub (uuid/next))
+        rp/cmd! (mock/stub
+                 (fn [_ _]
+                   (rp/handle-response {:status 400
+                                        :body   {:type :validation :code :binfile-v1-disabled}})))}
+       (await (hva/observe (imp/import-files {:project-id project-id
+                                              :entries    [target]
+                                              :on-job     #(swap! jobs conj %)
+                                              :on-package #(swap! phases conj %)})
+                           {:on-next #(swap! seen conj %)}))
+       (t/is (= [:pending :settled] @phases))
+       (t/is (empty? @jobs))
+       (t/is (= (tr "dashboard.import.import-error.binfile-v1-disabled")
+                (some :error @seen)))))))
+
 (t/deftest ^:async package-creation-reports-pending-and-ambiguous-failure
   (let [upload (rx/subject)
         create (rx/subject)
@@ -838,7 +868,7 @@
         calls     (atom [])
         rows      (atom {})
         seen      (atom [])
-        target    (entry :name "Only")]
+        target    (entry :name "Legacy.penpot" :type :binfile-v1)]
 
     (await
      (mock/with-mocks*
@@ -854,7 +884,8 @@
                                               :entries    [target]})
                            {:on-next #(swap! seen conj %)}))
 
-       (t/testing "the entry finishes without waiting for an event"
+       (t/testing "an admitted v1 finishes without waiting for an event"
+         (t/is (= 1 (get-in (first @calls) [:params :params :version])))
          (t/is (= [{:status  :queued
                     :file-id (:file-id target)}
                    {:status  :finish

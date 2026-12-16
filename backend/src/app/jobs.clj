@@ -1266,10 +1266,12 @@
    UPDATE storage_object SET touched_at = clock_timestamp()
     WHERE id IN (SELECT object_id FROM chunks)")
 
-(defn- retire-terminal-upload
+(defn retire-unreferenced-import-upload
+  "Retire an owned, unconsumed upload after the caller locks its session.
+  Keep it if any active import still references it."
   [cfg {:keys [id profile-id]}]
-  ;; Re-read references under the session lock after the transition, including
-  ;; imports from other tenants and legacy deliveries.
+  ;; Re-read references under the session lock, including imports from other
+  ;; tenants and legacy deliveries.
   (when-not (:active (db/exec-one! cfg [sql:active-upload-reference profile-id (str id)]))
     (db/exec-one! cfg [sql:retire-upload-chunks id])
     (db/delete! cfg :upload-session {:id id})))
@@ -1290,7 +1292,7 @@
                    expires-at)
                  id])
   (when-let [upload (::terminal-upload job)]
-    (retire-terminal-upload cfg upload))
+    (retire-unreferenced-import-upload cfg upload))
   (when-not (= "aborted" status)
     (run-on-terminal cfg (dissoc (decode-row job) :attempt-token ::terminal-upload)
                      (assoc terminal :status status)))

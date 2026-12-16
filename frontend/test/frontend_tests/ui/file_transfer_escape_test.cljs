@@ -63,7 +63,12 @@
                                   ([tag] (.createElement document tag))
                                   ([ns tag] (.createElementNS document ns tag))
                                   ([doc ns tag] (.createElementNS doc ns tag)))
-             i18n/tr (fn ([key] key) ([key & _] key))
+             i18n/tr (fn
+                       ([key] key)
+                       ([key & [arg]]
+                        (if (i18n/c? arg)
+                          (str key " " @arg)
+                          key)))
              webapi/revoke-uri (fn [_])
              st/emit! (mock/stub (fn [& events]
                                    (doseq [event events]
@@ -368,6 +373,57 @@
   (rd/flushSync #(.click (get-button container "labels.continue")))
   (await (async/wait-for #(some? (get-button container "labels.accept"))
                          "import starts")))
+
+(t/deftest ^:async v1-rejection-shows-conversion-guidance-and-keeps-the-v3-success
+  (let [legacy-upload-id (random-uuid)
+        modern-upload-id (random-uuid)
+        modern-job-id    (random-uuid)
+        watch            (rx/subject)
+        hint             "Legacy import is disabled"
+        guidance         "dashboard.import.import-error.binfile-v1-disabled"
+        rejection        (ex-info "Rejected" {:type :validation :code :binfile-v1-disabled :hint hint})
+        mocks            (get-import-package-mocks
+                          {"legacy" (rx/of {:session-id legacy-upload-id})
+                           "modern" (rx/of {:session-id modern-upload-id})}
+                          {legacy-upload-id (rx/throw rejection)
+                           modern-upload-id (rx/of {:id modern-job-id})}
+                          watch (atom []))]
+    (await
+     (with-dialog
+       :import #js {:project-id (random-uuid)
+                    :entries [(get-import-entry "legacy")
+                              (assoc (get-import-entry "modern") :type :binfile-v3)]}
+       mocks
+       (^:async fn [container _ _]
+         (await (start-import container))
+         (await (async/wait-for #(contains? @(:watches-started mocks) modern-job-id) "v3 job starts"))
+         (await (async/wait-for #(let [text (.-textContent container)]
+                                   (or (str/includes? text hint) (str/includes? text guidance)))
+                                "v1 error row renders"))
+         (t/is (str/includes? (.-textContent container) guidance))
+         (t/is (.-disabled (get-button container "labels.accept")))
+
+         (rx/push! watch {:status "completed" :result {}})
+         (rx/end! watch)
+         (await (async/wait-for #(.querySelector container "ul > li > p") "error summary renders"))
+         (t/is (= guidance (.-textContent (.querySelector container "ul > li > p"))))
+         (t/is (str/includes? (.-textContent container) "dashboard.import.import-message 1"))
+         (t/is (not (str/includes? (.-textContent container) "jobs.creation-ambiguous-warning"))))))))
+
+(t/deftest ^:async a-v1-worker-failure-shows-conversion-guidance-in-the-summary
+  (let [failure {:type :validation :code :binfile-v1-disabled :hint "Technical hint"}
+        create  (rx/of {:id (random-uuid)})
+        watch   (rx/of {:status "failed" :error failure})
+        mocks   (get-mocks create watch (atom []) (atom []))]
+    (await
+     (with-dialog
+       :import #js {:project-id (random-uuid) :entries [(get-import-entry "legacy")]}
+       mocks
+       (^:async fn [container _ _]
+         (await (start-import container))
+         (await (async/wait-for #(.querySelector container "ul > li > p") "error summary renders"))
+         (t/is (= "dashboard.import.import-error.binfile-v1-disabled"
+                  (.-textContent (.querySelector container "ul > li > p")))))))))
 
 (defn- ^:async check-controls
   [type control]

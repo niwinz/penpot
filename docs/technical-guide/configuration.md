@@ -1164,16 +1164,19 @@ EPS, PDF, XPS) that invoke Ghostscript.
 
 ### Import limits
 
-Penpot checks every `.penpot` file it imports against a set of limits, so that a single import cannot exhaust the server's memory or disk. When a file exceeds one, the import fails and the import dialog names the limit and its value.
+Penpot applies separate limits to the uploaded package and to the contents it reads from the package.
 
-The browser uploads each file in 25 MiB chunks. The backend accepts a set number of chunks per upload, which caps the size of a single `.penpot` file:
+The import dialog sends each package in 25 MiB chunks by default. The backend limits the number of chunks in an upload session and the byte size of each chunk, regardless of the package format. With default settings, the dialog can upload up to 500 MiB per package:
 
 ```bash
 # Backend
-PENPOT_QUOTES_UPLOAD_CHUNKS_PER_SESSION: 20   # 20 x 25 MiB = 500 MiB per file
+PENPOT_QUOTES_UPLOAD_CHUNKS_PER_SESSION: 20   # 20 x 25 MiB = 500 MiB per package in the dialog
+PENPOT_UPLOAD_MAX_CHUNK_SIZE: 31457280       # 30 MiB server limit per chunk
 ```
 
-Once the file is uploaded, the backend checks its content. Sizes are in bytes and count the uncompressed content:
+The HTTP request body limit is separate. `PENPOT_HTTP_SERVER_MAX_BODY_SIZE` defaults to 350 MiB (`367001600` bytes) and limits each request, including multipart overhead. For `import-binfile` with a multipart `file` upload, the entire package must fit in one request. With a chunked upload, the HTTP limit applies to each upload request, not to the assembled package.
+
+The following content limits apply only to v3 ZIP packages. Size limits count decompressed bytes, not the size of the uploaded archive:
 
 ```bash
 # Backend
@@ -1185,12 +1188,12 @@ PENPOT_BINFILE_IMPORT_MAX_ZIP_ENTRIES: 500000
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PENPOT_BINFILE_IMPORT_MAX_TEXT_ENTRY_SIZE` | `20971520` (20 MiB) | Max size of one design data entry: a shape, page, component, color, typography or the token set |
-| `PENPOT_BINFILE_IMPORT_MAX_TEXT_TOTAL_SIZE` | `524288000` (500 MiB) | Max size of all the design data in one `.penpot` file, including the libraries exported with it |
-| `PENPOT_BINFILE_IMPORT_MAX_BINARY_ENTRY_SIZE` | `104857600` (100 MiB) | Max size of one image or other media object |
-| `PENPOT_BINFILE_IMPORT_MAX_ZIP_ENTRIES` | `500000` | Max number of entries in the `.penpot` archive. Each shape is one entry, so this is close to a limit on layers |
+| `PENPOT_BINFILE_IMPORT_MAX_TEXT_ENTRY_SIZE` | `20971520` (20 MiB) | Max size of one JSON data entry, such as the manifest, a shape, a page, or a file's design tokens |
+| `PENPOT_BINFILE_IMPORT_MAX_TEXT_TOTAL_SIZE` | `524288000` (500 MiB) | Max combined size of JSON data entries the importer reads from the package, including bundled libraries |
+| `PENPOT_BINFILE_IMPORT_MAX_BINARY_ENTRY_SIZE` | `104857600` (100 MiB) | Max size of one binary object, such as an image |
+| `PENPOT_BINFILE_IMPORT_MAX_ZIP_ENTRIES` | `500000` | Max number of ZIP entries in the archive, including metadata and binary entries as well as layers |
 
-Raise a limit only as far as your server's memory allows: the import reads each design data entry into memory. These limits apply to the current `.penpot` format. Files in the deprecated v1 format keep a fixed 100 MiB limit per media object.
+Before raising the v3 limits, check that the import workers have enough memory and disk space. The importer reads each JSON data entry into memory. With [v1 import enabled](#legacy-v1-imports), the v1 reader keeps its own fixed limit of 100 MiB per media object.
 
 ### Temporary space for `.penpot` export
 
@@ -1200,11 +1203,22 @@ An abrupt process exit can leave a directory behind. Remove only directories kno
 
 ### Legacy v1 imports
 
-Penpot disables import of deprecated v1 `.penpot` files by default. To import a self-contained v1 package, set `PENPOT_FLAGS: [...] enable-binfile-v1-import` on the backends and workers that handle imports. This setting does not grant project access or affect v3 import and export. Opt-in v1 import still rejects images whose metadata or original bytes are missing from the package. It can omit a missing optional image thumbnail.
+Starting with Penpot 2.21, Penpot disables import of deprecated v1 `.penpot` files by default. v3 remains the current import and export format. To import a self-contained v1 package, add `enable-binfile-v1-import` to `PENPOT_FLAGS` on the backends and workers that handle imports. This flag does not grant project access or affect v3 import and export. The v1 importer still requires the image metadata and original bytes that the design needs. It can omit a missing optional image thumbnail.
 
-During a rolling upgrade, workers from earlier releases can still import v1 while upgraded workers reject it. Upgrade all import workers before relying on the default. To convert an old archive, import it on a Penpot version that accepts it, then re-export the files in the current v3 format.
+To convert an old package, import it in a Penpot version or instance that accepts v1 and can export v3. Export it there in v3. Renaming the file does not change its format.
 
-The same flag applies when cloning built-in templates. Before relying on the default, make sure the templates that users can select are available in v3, including any files cached locally under `builtin-templates`.
+#### Import API
+
+Both import RPCs accept an optional `version` of `1` or `3`. This is the package format, not the `version` field inside the v3 manifest.
+
+- `create-import-binfile-job` takes a completed chunked upload and an optional `params.version`. With v1 import off, an explicit `params.version: 1` for a valid, complete upload owned by the caller and an editable destination returns HTTP 400 with `type: validation` and `code: binfile-v1-disabled`. The server rejects the request before creating a job or assembling the chunks. This error describes the requested version, not the contents of the package. If the caller omits `version`, the worker assembles the package and detects its format. If it detects a supported v1 header while v1 import is off, the job fails with `binfile-v1-disabled`.
+- The legacy `import-binfile` RPC streams progress using Server-Sent Events (SSE). It still accepts either a multipart `file` or an `upload-id` for a completed chunked upload. With v1 import off, an explicit `version: 1` returns HTTP 400 `binfile-v1-disabled` before chunk assembly. If the caller omits `version`, the server detects the format during request setup and returns the same error for a detected v1 package before streaming.
+
+#### Upgrade checks
+
+During a rolling upgrade, workers from earlier releases may still import v1 because they do not enforce the flag. Upgrade all import workers before relying on the default.
+
+The flag also applies to `clone-template`. Before relying on the default, make sure the built-in templates that users can select are available in v3, including copies cached locally under `builtin-templates`.
 
 ## Frontend
 

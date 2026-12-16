@@ -699,15 +699,15 @@
         :class (stl/css :context-notification-error)}
        (tr "dashboard.import.import-warning")])
 
-    (when (= :import-success status)
-      [:*
-       [:> context-notification*
-        {:level (if (zero? import-success-total) :warning :success)}
-        (tr "dashboard.import.import-message" (i18n/c import-success-total))]
-       (when (pos? auto-linked-count)
-         [:> context-notification*
-          {:level :success}
-          (tr "dashboard.import.auto-linked-libraries" (i18n/c auto-linked-count))])])
+    (when (or (= :import-success status)
+              (and (= :import-error status) (pos? import-success-total)))
+      [:> context-notification*
+       {:level (if (zero? import-success-total) :warning :success)}
+       (tr "dashboard.import.import-message" (i18n/c import-success-total))])
+    (when (and (= :import-success status) (pos? auto-linked-count))
+      [:> context-notification*
+       {:level :success}
+       (tr "dashboard.import.auto-linked-libraries" (i18n/c auto-linked-count))])
 
     (when (= :import-error status)
       [:> context-notification*
@@ -741,8 +741,8 @@
                            :class (stl/css :import-error-detail)
                            :typography t/body-small}
                  (cond
-                   ;; a limit message is written for the user
-                   (= :limit (:error-kind entry))
+                   ;; These messages are already translated for the user.
+                   (contains? #{:limit :binfile-v1-disabled} (:error-kind entry))
                    err
 
                    (and (string? err)

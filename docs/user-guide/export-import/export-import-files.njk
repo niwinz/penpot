@@ -42,50 +42,40 @@ desc: Learn how to import and export files in Penpot, the free, open-source desi
 <figure><img src="/img/import-export/export-libraries.webp" alt="Export penpot file" /></figure>
 
 <h2 id="files-import">Import Penpot files</h2>
-<p class="advice">Each .penpot file can be up to 500MB. Penpot also limits what a file can contain. See <a href="#import-limits">Import limits</a>.</p>
+<p>Penpot exports and imports <code class="language-text">.penpot</code> files in the current v3 format. A v3 file is a ZIP archive with a specific <a href="/user-guide/export-import/penpot-file-format/#whats-inside">Penpot structure</a>. You can select a file with a <code class="language-text">.zip</code> extension if it contains a valid Penpot package, but not a general-purpose ZIP archive.</p>
+<p class="advice">By default, you can upload up to 500 MiB per package. Penpot also limits the unpacked contents of v3 packages. See <a href="#import-limits">Import limits</a>.</p>
 
-<p>The import option is at the projects menu. Press “Import files” and then select one or more .penpot files to import. You can import a .zip file as well.</p>
+<p>In the project menu, select <strong>Import files</strong>, then choose one or more Penpot files.</p>
 <figure><img src="/img/import-export/import-menu.webp" alt="Import penpot file" /></figure>
-<p>Right before importing the files to your project, you’ll still have the opportunity to review the items to be imported, have the information about the ones that can not be imported and also the chance to discard files. Each file shows its size.</p>
+<p>Before importing, you can review the designs Penpot found, see their sizes and any problems, and remove files from the selection.</p>
 <figure><img src="/img/import-export/import-selection.webp" alt="Import penpot file" /></figure>
 <p>The import goes through three steps, shown at the top of the dialog:</p>
 <ol>
-  <li><strong>Check</strong>: Penpot makes sure each file can be imported.</li>
+  <li><strong>Check</strong>: Penpot reads the selected packages so you can review the designs.</li>
   <li><strong>Upload</strong>: the files are sent to Penpot, with a progress bar.</li>
   <li><strong>Import</strong>: Penpot rebuilds the pages, components and assets in your project. Large files can take several minutes.</li>
 </ol>
 <p>If you cancel an import, files that are still importing are not added. Files that already finished stay in your project.</p>
-<p>When exporting or importing a current .penpot file, Penpot reuses images it can recover. If it cannot recover an image, it keeps the rest of the design and uses a transparent image in its place. If only the image's thumbnail is missing, Penpot keeps the original image.</p>
+<p>When exporting or importing a v3 <code class="language-text">.penpot</code> file, Penpot reuses images it can recover. If it cannot recover an image, it keeps the rest of the design and uses a transparent image in its place. If only the image's thumbnail is missing, Penpot keeps the original image.</p>
+
+<h3 id="convert-a-v1-file">Convert a v1 file</h3>
+<p>Starting with Penpot 2.21, import of old v1 <code class="language-text">.penpot</code> files is off by default. To convert a v1 file, import it in a Penpot version or instance that accepts v1 and can export v3. Export it there as v3, then import the new file into your project. Renaming the file does not convert it.</p>
+<p>Self-hosted administrators can <a href="/technical-guide/configuration/#legacy-v1-imports">enable v1 import</a> for packages that contain their required original images.</p>
 
 <h3 id="import-limits">Import limits</h3>
-<p>Penpot rejects a file that exceeds one of these limits, and the import dialog says which one. These are the default values. A self-hosted Penpot can use different ones.</p>
+<p>The default upload limit is 500 MiB per package, including any libraries it contains. The upload limit counts the bytes sent to Penpot, before unpacking. The following default limits apply separately to the contents of each v3 package:</p>
 <ul>
-  <li><strong>File size</strong>: up to 500MB per .penpot file.</li>
-  <li><strong>Design data per element</strong>: up to 20MB for one layer, page, component, color, typography or the design tokens of a file.</li>
-  <li><strong>Design data per file</strong>: up to 500MB for one .penpot file, including the libraries exported with it.</li>
-  <li><strong>Images</strong>: up to 100MB per image.</li>
-  <li><strong>Number of elements</strong>: up to 500,000 layers and assets per .penpot file, counting every file and library exported in it.</li>
+  <li><strong>One data entry</strong>: up to 20 MiB unpacked, for example for a shape, a page, a component, or the design tokens of one file.</li>
+  <li><strong>All data entries combined</strong>: up to 500 MiB unpacked, including the data for any libraries in the package.</li>
+  <li><strong>One binary object</strong>: up to 100 MiB unpacked, for example for one image.</li>
+  <li><strong>ZIP entries</strong>: up to 500,000 entries across the whole archive, not just layers.</li>
 </ul>
-<p>To import a file that exceeds a limit, change it in the Penpot it came from and export it again: split large files into several files, simplify very complex layers, or replace large images with smaller versions. If you use a self-hosted Penpot, your administrator can raise the limits. See <a href="/technical-guide/configuration/#import-limits">Import limits</a> in the technical guide.</p>
+<p>If the import dialog reports a limit, change the design in its original Penpot instance and export it again. For example, split a large design into smaller packages, simplify complex layers, or replace large images with smaller versions. If you use self-hosted Penpot, your administrator can change the <a href="/technical-guide/configuration/#import-limits">upload and v3 content limits</a>.</p>
 
 <h3 id="import-link-libraries">Link libraries on import</h3>
 <p>Files exported with <strong>Link matching libraries on import</strong> are linked to the shared libraries of the destination team that have the same names. When there is exactly one match and you can edit it, Penpot links it automatically. When several libraries match, or the only match is one you can't edit, the dialog asks you to select the library for each file. When there is no match, the file is imported without the link.</p>
 
 <h2 id="penpot-formats">Penpot file format</h2>
-<p>Penpot exports to a unique format that streamlines the import and export of files and assets by being more efficient and interoperable.</p>
-<p>Unlike other design tools, <strong>Penpot's format is built on standard languages</strong>. The exported file is essentially a ZIP archive containing binary assets (such as bitmap and vector images) alongside a readable JSON structure. By avoiding proprietary formats, Penpot empowers users with autonomy from specific tools while enabling seamless third-party integrations.</p>
-<p>For a detailed look at what's inside a .penpot file, see <a href="/user-guide/export-import/penpot-file-format/">The .penpot file format</a>. Developers can also check the <a href="/technical-guide/developer/data-model/penpot-file-format/">technical specification</a>.</p>
-
-<h3>Deprecated Penpot file formats</h3>
-<h4>[Deprecated] Binary file (.penpot) — v1</h4>
-<p>Starting with Penpot 2.21, v1 import is off by default. Self-hosted administrators can <a href="/technical-guide/configuration/#legacy-v1-imports">enable limited v1 import</a> for older files that contain their original images. To convert a v1 file, import it in a version or instance that accepts it, then export it again in the current format.</p>
-<h4>[Deprecated] Standard file (.zip) — v2 (never released)</h4>
-<p>The open one. A compressed file that includes SVG and JSON. This format was developed but never released to users.</p>
-<ul>
-  <li>✅ Allows the file to be opened by other softwares (still, for those cases export to SVG seems to be the common practice).</li>
-  <li>✅ Allows some automations and integrations.</li>
-  <li>✅ Is a transparent, existing, open standard format.</li>
-  <li>❌ Highly inefficient in terms of memory and transfer time when exporting and importing (this is because SVG).</li>
-</ul>
+<p>A v3 file stores design data as readable JSON alongside binary assets such as images. See <a href="/user-guide/export-import/penpot-file-format/">The .penpot file format</a> for the archive structure and format history, or the <a href="/technical-guide/developer/data-model/penpot-file-format/">technical specification</a> for the schema.</p>
 
 

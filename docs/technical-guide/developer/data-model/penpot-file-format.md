@@ -20,9 +20,9 @@ The `.penpot` format (version 3) uses a ZIP container with JSON files for metada
 
 | Version | Description | Status |
 |---------|-------------|--------|
-| v1 | Custom binary format | Deprecated |
-| v2 | SQLite-based format | Removed (never released) |
-| v3 | ZIP + JSON format | **Current** |
+| v1 | Custom binary format | Deprecated; [import off by default](../../../configuration/#legacy-v1-imports) |
+| v2 | Historical format | Never released |
+| v3 | ZIP + JSON format | **Current** for import and export |
 
 ## File Structure
 
@@ -56,7 +56,7 @@ pencil.penpot (ZIP archive)
 
 ## Manifest Specification
 
-The `manifest.json` file is the root of the archive and contains metadata about the export.
+The `manifest.json` file is at the root of the v3 archive and contains metadata about the export. Its `version: 1` identifies the manifest schema, not the deprecated v1 binary format or the version to pass to the import API.
 
 ### Schema
 
@@ -81,7 +81,7 @@ The `manifest.json` file is the root of the archive and contains metadata about 
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `version` | integer | Yes | Format version (currently `1`) |
+| `version` | integer | Yes | Manifest schema version (currently `1`) |
 | `type` | string | Yes | Must be `"penpot/export-files"` |
 | `generatedBy` | string | No | Penpot version that created the file |
 | `refer` | string | No | Source system (typically `"penpot"`) |

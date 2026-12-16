@@ -459,14 +459,20 @@
   (s/keys :req [::db/pool ::sto/storage ::bfc/project-id ::bfc/profile-id ::bfc/input]
           :opt [::ignore-index-errors?]))
 
-(defn check-import-enabled
-  "Reject a requested or verified v1 import when the instance has not opted in."
+(defn get-import-disabled-error
+  "Return the validation error for a disabled v1 import, or nil."
   [version]
   (when (and (= 1 version) (not (contains? cf/flags :binfile-v1-import)))
-    (ex/raise :type :validation
+    (ex/error :type :validation
               :code :binfile-v1-disabled
               :hint "legacy Penpot file imports are disabled; use a v3 Penpot file"
               ::wrk/non-retryable true)))
+
+(defn check-import-enabled
+  "Reject a requested or verified v1 import when the instance has not opted in."
+  [version]
+  (when-let [cause (get-import-disabled-error version)]
+    (throw cause)))
 
 (defn- get-supported-header
   [input]

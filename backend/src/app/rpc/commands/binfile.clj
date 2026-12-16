@@ -165,12 +165,16 @@
       (or (some? file) (some? upload-id)))]])
 
 (sv/defmethod ::import-binfile
-  "Import a penpot file in a binary format.
+  "Import a `.penpot` package and stream progress.
 
   The file content may be provided either as a multipart `file` upload
   or as an `upload-id` referencing a completed chunked-upload session,
   which allows importing files larger than the multipart size limit.
-  "
+
+  If version is omitted, the server detects the format from the file.
+  Since Penpot 2.21, v1 import requires `enable-binfile-v1-import`.
+  When disabled, a declared or detected v1 import returns HTTP 400
+  `binfile-v1-disabled` before the event stream starts."
   {::doc/added "1.15"
    ::doc/changes [["1.20" "Set default version to 3"]
                   ["2.15" "Add upload-id param for chunked upload support"]]

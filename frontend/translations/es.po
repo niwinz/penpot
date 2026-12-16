@@ -747,6 +747,13 @@ msgstr "Conectar bibliotecas seleccionadas"
 msgid "dashboard.import.file-name-label"
 msgstr "Nombre del archivo"
 
+#: src/app/main/data/imports.cljs:120
+msgid "dashboard.import.import-error.binfile-v1-disabled"
+msgstr ""
+"Esta instancia de Penpot no admite archivos .penpot en formato v1. Para "
+"convertir este archivo, impórtalo en una versión o instancia de Penpot "
+"que acepte v1 y vuelve a exportarlo en formato v3."
+
 #: src/app/main/ui/dashboard/import.cljs:742
 msgid "dashboard.import.import-error.check-error"
 msgstr "No hemos podido verificar este archivo."
