@@ -13,6 +13,7 @@
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
+   [app.features.file-gc-pending :as pending]
    [app.media.svg :as svg]
    [app.rpc :as-alias rpc]
    [app.rpc.commands.auth :as cauth]
@@ -50,12 +51,149 @@
                   :mtype "image/jpeg"}}
          extra))
 
+(defn- create-file-at-revision
+  [profile revn]
+  (let [{:keys [id]} (th/create-file* 1 {:profile-id (:id profile)
+                                         :project-id (:default-project-id profile)})]
+    (th/db-update! :file {:revn revn} {:id id} {::db/return-keys true})))
+
 (defn- await-thumbnail-step
   [result]
   (let [value (deref result 10000 ::timeout)]
     (when (= ::timeout value)
       (throw (ex-info "Timed out waiting for thumbnail upload" {})))
     value))
+
+(t/deftest thumbnail-upload-registers-and-reactivates-without-replacing-the-check
+  (let [profile (th/create-profile* 1)
+        file    (create-file-at-revision profile 43)
+        file-id (:id file)
+        params  (thumbnail-upload profile file {::th/type :create-file-thumbnail :revn 42})
+        key     {:file-id file-id :gc "file-thumbnail"}]
+    (t/is (th/success? (th/multipart-command! params)))
+    (let [check (th/db-get :file-gc-pending key)]
+      (t/is (some? check))
+      (th/db-update! :file-thumbnail {:deleted-at (ct/now)} {:file-id file-id :revn 42})
+      (t/is (th/success? (th/multipart-command! params)))
+      (t/is (some? (th/db-get :file-thumbnail {:file-id file-id :revn 42})))
+      (t/is (= check (th/db-get :file-gc-pending key))))))
+
+(t/deftest thumbnail-upload-rolls-back-with-its-check
+  (let [profile  (th/create-profile* 1)
+        file     (th/create-file* 1 {:profile-id (:id profile)
+                                     :project-id (:default-project-id profile)})
+        params   (thumbnail-upload profile file {::th/type :create-file-thumbnail :revn 0})
+        register pending/register-file-thumbnail]
+    (with-redefs [pending/register-file-thumbnail (fn [cfg id]
+                                                    (register cfg id)
+                                                    (throw (ex-info "Abort upload" {})))]
+      (t/is (some? (:error (th/multipart-command! params)))))
+    (t/is (empty? (th/db-query :file-thumbnail {:file-id (:id file)})))
+    (t/is (nil? (th/db-get :file-gc-pending {:file-id (:id file) :gc "file-thumbnail"})))))
+
+(t/deftest late-thumbnail-upload-registers-after-check-and-purge
+  (let [profile (th/create-profile* 1)
+        file    (create-file-at-revision profile 43)
+        file-id (:id file)
+        params  (thumbnail-upload profile file {::th/type :create-file-thumbnail :revn 42})]
+    (t/is (th/success? (th/multipart-command! params)))
+    (th/run-task! :file-gc-scheduler)
+    (let [job (first (th/db-query :job {:name "file-thumbnail-gc" :status "new"}))]
+      (t/is (= "completed" (:status (th/execute-job th/*system* job)))))
+    (t/is (nil? (th/db-get :file-gc-pending {:file-id file-id :gc "file-thumbnail"})))
+    (t/is (some? (th/db-get :file-thumbnail {:file-id file-id :revn 42})))
+    (th/db-update! :file-thumbnail {:deleted-at (ct/in-past "1h")} {:file-id file-id :revn 42})
+    (th/run-task! :file-assets-gc)
+    (t/is (nil? (th/db-get :file-thumbnail {:file-id file-id :revn 42} {::db/remove-deleted false})))
+    (t/is (th/success? (th/multipart-command! params)))
+    (t/is (some? (th/db-get :file-gc-pending {:file-id file-id :gc "file-thumbnail"})))))
+
+(t/deftest concurrent-thumbnail-uploads-register-one-check
+  (let [profile  (th/create-profile* 1)
+        file     (create-file-at-revision profile 43)
+        entered1 (promise)
+        entered2 (promise)
+        proceed1 (promise)
+        proceed2 (promise)
+        finished (promise)
+        register pending/register-file-thumbnail
+        params1  (thumbnail-upload profile file {::th/type :create-file-thumbnail :revn 42})
+        params2  (assoc (thumbnail-upload profile file {::th/type :create-file-thumbnail :revn 43})
+                        :media {:filename "sample.jpg"
+                                :size 312043
+                                :path (th/tempfile "backend_tests/test_files/sample.jpg")
+                                :mtype "image/jpeg"})
+        counter  (atom 0)]
+    (with-redefs [pending/register-file-thumbnail
+                  (fn [cfg id]
+                    (let [n (swap! counter inc)]
+                      (deliver (if (= n 1) entered1 entered2) true)
+                      (await-thumbnail-step (if (= n 1) proceed1 proceed2))
+                      (register cfg id)))]
+      (let [first-request  (future (let [result (th/multipart-command! params1)]
+                                     (deliver finished result)
+                                     result))
+            second-request (future (let [result (th/multipart-command! params2)]
+                                     (deliver finished result)
+                                     result))]
+        (try
+          (await-thumbnail-step entered1)
+          (await-thumbnail-step entered2)
+          (deliver proceed1 true)
+          (t/is (th/success? (await-thumbnail-step finished)))
+          (deliver proceed2 true)
+          (t/is (th/success? (await-thumbnail-step first-request)))
+          (t/is (th/success? (await-thumbnail-step second-request)))
+          (finally
+            (deliver proceed1 true)
+            (deliver proceed2 true)))))
+    (t/is (= 1 (count (th/db-query :file-gc-pending {:file-id (:id file) :gc "file-thumbnail"}))))
+    (t/is (= #{42 43} (into #{} (map :revn) (th/db-query :file-thumbnail {:file-id (:id file)}))))
+    (binding [cf/flags (disj cf/flags :feature-fdata-pointer-map :file-media-gc)]
+      (th/run-task! :file-gc-scheduler))
+    (let [job (first (th/db-query :job {:name "file-thumbnail-gc"}))]
+      (t/is (= "completed" (:status (th/execute-job th/*system* job))))
+      (t/is (some? (:deleted-at (th/db-get :file-thumbnail {:file-id (:id file) :revn 42}
+                                           {::db/remove-deleted false}))))
+      (t/is (some? (th/db-get :file-thumbnail {:file-id (:id file) :revn 43})))
+      (t/is (nil? (th/db-get :file-gc-pending {:file-id (:id file) :gc "file-thumbnail"}))))))
+
+(t/deftest thumbnail-publication-blocks-a-claimed-check-until-it-commits
+  (let [profile  (th/create-profile* 1)
+        file     (create-file-at-revision profile 43)
+        file-id  (:id file)
+        params   (thumbnail-upload profile file {::th/type :create-file-thumbnail :revn 43})
+        entered  (promise)
+        proceed  (promise)
+        register pending/register-file-thumbnail]
+    (th/db-insert! :file-thumbnail {:file-id file-id :revn 42})
+    (th/db-insert! :file-gc-pending {:file-id file-id :gc "file-thumbnail"
+                                     :next-attempt-at (ct/in-past "1h")})
+    (with-redefs [pending/register-file-thumbnail
+                  (fn [cfg id]
+                    (deliver entered true)
+                    (await-thumbnail-step proceed)
+                    (register cfg id))]
+      (let [request (future (th/multipart-command! params))]
+        (try
+          (await-thumbnail-step entered)
+          (binding [cf/flags (disj cf/flags :file-media-gc :feature-fdata-pointer-map)]
+            (th/run-task! :file-gc-scheduler))
+          (let [job (first (th/db-query :job {:name "file-thumbnail-gc" :status "new"}))]
+            (t/is (= "completed" (:status (th/execute-job th/*system* job)))))
+          (t/is (some? (th/db-get :file-thumbnail {:file-id file-id :revn 42})))
+          (t/is (some? (th/db-get :file-gc-pending {:file-id file-id :gc "file-thumbnail"})))
+          (finally
+            (deliver proceed true)))
+        (t/is (th/success? (await-thumbnail-step request)))))
+    (binding [cf/flags (disj cf/flags :file-media-gc :feature-fdata-pointer-map)]
+      (th/run-task! :file-gc-scheduler))
+    (let [job (first (th/db-query :job {:name "file-thumbnail-gc" :status "new"}))]
+      (t/is (= "completed" (:status (th/execute-job th/*system* job)))))
+    (t/is (some? (:deleted-at (th/db-get :file-thumbnail {:file-id file-id :revn 42}
+                                         {::db/remove-deleted false}))))
+    (t/is (some? (th/db-get :file-thumbnail {:file-id file-id :revn 43})))
+    (t/is (nil? (th/db-get :file-gc-pending {:file-id file-id :gc "file-thumbnail"})))))
 
 (defn- upload-across-deletion
   [params deletion]

@@ -277,12 +277,12 @@
         revision (uuid/next)]
     (th/insert-history {:id revision :file-id file-id :revn 1 :kind fchanges/revision-kind})
     (th/db-update! :file {:deleted-at (ct/in-past "1h")} {:id file-id})
-    (t/is (= {:processed 0} (th/run-task! :file-history-gc {})))
+    (t/is (= {:scheduled 0} (th/run-task! :file-snapshots-gc)))
     (t/is (some? (find-file file-id)))
     (t/is (some? (th/db-get :file-change {:id revision :file-id file-id}
                             {::db/remove-deleted false})))))
 
-(t/deftest history-gc-preserves-a-retained-revision-pair
+(t/deftest snapshot-purge-preserves-a-retained-revision-pair
   (let [profile  (th/create-profile* 1)
         file     (th/create-file* 1 {:profile-id (:id profile)
                                      :project-id (:default-project-id profile)})
@@ -291,7 +291,7 @@
         deadline (ct/in-past "1h")]
     (th/insert-history {:id revision :file-id file-id :revn 1 :kind fchanges/revision-kind :deleted-at deadline}
                        {:type "revision"})
-    (t/is (= {:processed 0} (th/run-task! :file-history-gc {})))
+    (th/run-task! :purge-file-snapshot {:file-id file-id :snapshot-id revision})
     (t/is (some? (th/db-get :file-change {:id revision :file-id file-id}
                             {::db/remove-deleted false})))
     (t/is (some? (th/db-get :file-data {:id revision :file-id file-id}
@@ -306,7 +306,7 @@
         deadline (ct/in-past "1h")]
     (th/insert-history {:id revision :file-id file-id :revn 1 :kind fchanges/revision-kind :deleted-at deadline})
     (th/db-update! :file {:deleted-at deadline} {:id file-id})
-    (t/is (= {:processed 0} (th/run-task! :file-history-gc {})))
+    (t/is (= {:scheduled 0} (th/run-task! :file-snapshots-gc)))
     (t/is (some? (th/db-get :file-change {:id revision :file-id file-id}
                             {::db/remove-deleted false})))))
 
@@ -357,18 +357,16 @@
       (t/is (false? (:has-media-trimmed (find-file library-id)))))))
 
 (t/deftest deletes-the-pending-file-changes
-  ;; The collector removes the expired snapshot without removing the live base.
+  ;; Purging an expired snapshot does not remove the live base.
   (let [profile (th/create-profile* 1)
         file    (th/create-file* 1 {:profile-id (:id profile)
                                     :project-id (:default-project-id profile)})
         file-id (:id file)
         base    (get-history-slots file-id)
-        _       (th/insert-history {:file-id file-id :revn 1
-                                    :kind fchanges/snapshot-kind :label "Expired"
-                                    :deleted-at (ct/in-past "10m")})
-        result  (th/run-task! :file-history-gc {})]
-
-    (t/is (= {:processed 1} result))
+        snapshot (th/insert-history {:file-id file-id :revn 1
+                                     :kind fchanges/snapshot-kind :label "Expired"
+                                     :deleted-at (ct/in-past "10m")})]
+    (th/run-task! :purge-file-snapshot {:file-id file-id :snapshot-id (:id snapshot)})
     (t/is (= base (get-history-slots file-id)))))
 
 (t/deftest deletes-the-undated-revision-of-an-expired-file
@@ -386,48 +384,6 @@
       (t/is (nil? (th/db-get :file-change {:id rev-id} {::db/remove-deleted false})))
       (t/is (nil? (th/db-get :file-data {:file-id (:id file) :id rev-id}
                              {::db/remove-deleted false}))))))
-
-(t/deftest deletes-the-pending-file-changes-of-several-chunks
-  ;; More pending rows than the chunk size: the plan walks the cursor and each
-  ;; chunk locks its own rows, one query per file, with a constant `file_id`
-  ;; so the planner prunes the partition.
-  (let [profile (th/create-profile* 1)
-        file    (th/create-file* 1 {:profile-id (:id profile)
-                                    :project-id (:default-project-id profile)})
-        file-id (:id file)
-        base    (get-history-slots file-id)
-        _       (dotimes [revn 5]
-                  (th/insert-history {:file-id file-id
-                                      :revn (inc revn)
-                                      :kind fchanges/snapshot-kind :label "Expired"
-                                      :deleted-at (ct/in-past "10m")}))
-        result  (th/run-task! :file-history-gc {:chunk-size 2})]
-
-    (t/is (= {:processed 5} result))
-    (t/is (= base (get-history-slots file-id)))))
-
-(t/deftest a-chunk-spanning-several-files-deletes-all-of-them
-  ;; The rows of one chunk can belong to different files. Each group is locked
-  ;; with its own `file_id`, and every row is still deleted; buffering the
-  ;; groups instead of locking them would leave them behind.
-  (let [profile (th/create-profile* 1)
-        opts    {:profile-id (:id profile)
-                 :project-id (:default-project-id profile)}
-        ids     [(:id (th/create-file* 1 opts))
-                 (:id (th/create-file* 2 opts))]
-        bases   (mapv get-history-slots ids)
-        _       (doseq [file-id ids]
-                  (dotimes [revn 2]
-                    (th/insert-history {:file-id file-id
-                                        :revn (inc revn)
-                                        :kind fchanges/snapshot-kind :label "Expired"
-                                        :deleted-at (ct/in-past "10m")})))
-
-        ;; one chunk holds the rows of both files
-        result  (th/run-task! :file-history-gc {:chunk-size 4})]
-
-    (t/is (= {:processed 4} result))
-    (t/is (= bases (mapv get-history-slots ids)))))
 
 (t/deftest due-profile-purges-owned-defaults-before-finalization
   (let [profile (th/create-profile* 1)
@@ -474,8 +430,8 @@
     (t/is (= {:deleted true} (run-reason-purge :file (:id unrelated))))
     (t/is (nil? (run-reason-purge :project project-id)))
     (t/is (nil? (run-reason-purge :team team-id)))
-    (t/is (= {:processed 0} (th/run-task! :file-assets-gc {})))
-    (t/is (= {:processed 0} (th/run-task! :file-history-gc {})))
+    (t/is (= 0 (:processed (th/run-task! :purge-file-media-objects))))
+    (t/is (= {:scheduled 0} (th/run-task! :file-snapshots-gc)))
     (t/is (= {:admitted 0} (th/run-task! :purge-team-font-variant-scheduler)))
     (t/is (some? (find-file (:id file))))
     (t/is (nil? (find-file (:id unrelated))))
@@ -794,20 +750,21 @@
             (t/is (= {:file-ids [(:id file)]} (get-in event [:props :objects])))
             (t/is (= "purge-file" (get-in event [:context :triggered-by])))))))))
 
-(t/deftest gc-emits-no-event-without-a-consumer
-  ;; The GC must stay silent when the audit log is off, even though the row is
-  ;; still purged.
+(t/deftest gc-audits-purges-without-an-external-consumer
   (with-mocks [audit-mock {:target 'app.loggers.audit/submit :return nil}]
-    (let [profile (th/create-profile* 1 {:is-active true})
-          team    (th/create-team* 74 {:profile-id (:id profile)})]
-      (th/db-update! :team {:deleted-at (ct/in-past "1h")} {:id (:id team)})
-      (th/db-update! :project {:deleted-at (ct/in-past "1h")}
-                     {:id (:default-project-id team)})
-      (th/reset-mock! audit-mock)
-      (t/is (= {:deleted true} (run-reason-purge :project (:default-project-id team))))
-      (t/is (= {:deleted true} (run-reason-purge :team (:id team))))
-      (t/is (nil? (th/db-get :team {:id (:id team)} {::db/remove-deleted false})))
-      (t/is (empty? (:call-args-list @audit-mock))))))
+    (th/with-audit-config (disj cf/flags :nexus :admin-console)
+      (let [profile (th/create-profile* 1 {:is-active true})
+            team    (th/create-team* 74 {:profile-id (:id profile)})]
+        (th/db-update! :team {:deleted-at (ct/in-past "1h")} {:id (:id team)})
+        (th/db-update! :project {:deleted-at (ct/in-past "1h")}
+                       {:id (:default-project-id team)})
+        (th/reset-mock! audit-mock)
+        (t/is (= {:deleted true} (run-reason-purge :project (:default-project-id team))))
+        (t/is (= {:deleted true} (run-reason-purge :team (:id team))))
+        (t/is (nil? (th/db-get :team {:id (:id team)} {::db/remove-deleted false})))
+        (t/is (= [{:project-ids [(:default-project-id team)]}
+                  {:team-ids [(:id team)]}]
+                 (mapv #(get-in % [:props :objects]) (events-named audit-mock "hard-delete-objects"))))))))
 
 (t/deftest marked-main-payload-remains-until-file-purge
   (let [profile (th/create-profile* 1)

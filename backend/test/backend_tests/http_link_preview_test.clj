@@ -159,6 +159,29 @@
         (t/is (str/includes? (::yres/body response) (str "/assets/by-id/" (:id latest))))
         (t/is (not (str/includes? (::yres/body response) (str (:id old)))))))))
 
+(t/deftest file-thumbnail-gc-keeps-the-preview-before-and-after-publication
+  (let [profile (th/create-profile* 1)
+        file    (th/create-file* 1 {:profile-id (:id profile)
+                                    :project-id (:default-project-id profile)})
+        file-id (:id file)
+        object  (create-file-thumbnail! file-id)
+        params  {:file-id (str file-id)}]
+    (th/db-update! :file {:revn 3} {:id file-id})
+    (th/db-insert! :file-thumbnail {:file-id file-id :revn 2 :media-id (:id object)})
+    (th/db-insert! :file-gc-pending {:file-id file-id :gc "file-thumbnail" :next-attempt-at (ct/in-past "1h")})
+    (with-redefs [cf/flags (conj cf/flags :link-preview)]
+      (let [before (::yres/body (run-handler params))]
+        (th/run-task! :file-thumbnail-gc {:file-id file-id})
+        (t/is (= before (::yres/body (run-handler params))))
+        (t/is (str/includes? before (str "/assets/by-id/" (:id object)))))
+      (th/db-insert! :file-thumbnail {:file-id file-id :revn 3 :media-id nil})
+      (th/db-insert! :file-gc-pending {:file-id file-id :gc "file-thumbnail" :next-attempt-at (ct/in-past "1h")})
+      (let [before (::yres/body (run-handler params))]
+        (t/is (str/includes? before "/images/penpot-link-preview.png"))
+        (th/run-task! :file-thumbnail-gc {:file-id file-id})
+        (t/is (= before (::yres/body (run-handler params))))
+        (t/is (some? (th/db-get :file-thumbnail {:file-id file-id :revn 3})))))))
+
 (t/deftest link-preview-escapes-file-name
   ;; Hostile file names are HTML-escaped in the rendered meta tags.
   (let [profile (th/create-profile* 1)

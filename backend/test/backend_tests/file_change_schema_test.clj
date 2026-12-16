@@ -392,8 +392,8 @@
         file-id (:id (th/create-file* 1 opts))
         other   (:id (th/create-file* 2 opts))
         branch  (uuid/next)
-        snap    {:file-id file-id :revn 42 :kind 1 :label "Snapshot"}
-        rev     {:file-id file-id :revn 42 :kind 2}]
+        snap    {:file-id file-id :revn 42 :kind 1}
+        rev     {:file-id file-id :revn 42 :kind 2 :label "Named revision"}]
     (t/testing "a snapshot and a change can share a revision number"
       (th/insert-history (assoc snap :deleted-at #inst "2000-01-01"))
       (th/insert-history rev)

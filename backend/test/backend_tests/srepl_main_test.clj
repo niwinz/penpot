@@ -73,10 +73,11 @@
 ;; --- TESTS
 
 (t/deftest standalone-snapshot-helpers-are-not-public
-  (let [publics (ns-publics 'app.srepl.main)]
-    (t/is (not (contains? publics 'take-file-snapshot)))
-    (t/is (not (contains? publics 'restore-file-snapshot)))
-    (t/is (not (contains? publics 'list-file-snapshots)))))
+  (let [publics (ns-publics 'app.srepl.main)
+        removed '#{take-file-snapshot take-file-snapshot!
+                   restore-file-snapshot restore-file-snapshot!
+                   list-file-snapshots list-file-snapshots!}]
+    (t/is (not-any? publics removed))))
 
 (t/deftest parse-emails
   (t/is (= ["some@example.com"]

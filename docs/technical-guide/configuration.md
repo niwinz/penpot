@@ -1005,9 +1005,27 @@ PENPOT_OBJECTS_STORAGE_S3_ENDPOINT: <endpoint-uri>
 These settings are equally useful if you have a Minio storage system.
 </p>
 
+#### Permanent storage cleanup
+
+`storage-gc-deleted` removes objects already marked for deletion in batches. If one or more deletions fail, Penpot keeps all the database records for that batch and continues with later batches. The next run retries the failed batch, including objects already removed. `penpot_storage_gc_deleted_objects_total` counts only deletions that commit.
+
+When upgrading from a version that does not handle partial storage deletions, pause `storage-gc-deleted` scheduling and do not start manual runs. Let active runs finish or stop the old workers that run them. Do not resume the job until all workers that can pick it up have been updated and no old manual run is still active.
+
+#### Incomplete upload cleanup
+
+`storage-pending-gc` reclaims uploads that are at least 24 hours old and still pending. It skips uploads that hold a row lock and keeps the database record when physical deletion fails, so it can retry on the next run. Pending uploads and deletions hold a database connection while they wait for storage. They suspend PostgreSQL's idle-transaction timeout for those transactions only; storage I/O timeouts still apply. This does not reconcile an S3 write that completes after the uploader loses its PostgreSQL connection and row lock.
+
+When upgrading from the previous implementation of `storage-pending-gc`:
+
+1. Pause the old scheduler and stop manual invocations. Prevent old workers from claiming more cleanup jobs and let active runs finish, including runs that already removed their database rows but are still deleting blobs.
+2. Stop admission of old uploads and let active uploads finish. Update every backend that can upload objects and every worker that can consume the cleanup queue. Keep updated workers stopped or start the backend with `disable-backend-worker` in `PENPOT_FLAGS` until the old processes have drained.
+3. Resume cleanup only after the last old uploader and cleanup run has stopped. The job keeps its name; an existing queued job can run on a compatible updated worker without being renamed or requeued.
+
 ### File Data Storage
 
 __Since version 2.11.0__
+
+`PENPOT_DEFAULT_BLOB_VERSION` selects the format for new persisted blobs: `4` is the default (Fressian with Zstd); `5` uses Fressian with LZ4. The backend reads both formats regardless of the write setting and rejects versions 1–3. This setting does not select a storage backend or convert existing blobs. See the [stored-data upgrade check](/technical-guide/getting-started/docker/#check-stored-data-before-upgrading-to-a-backend-that-requires-blob-v4-or-v5).
 
 You can change the file data storage backend with `PENPOT_FILE_DATA_BACKEND` environment variable. Possible values are:
 
@@ -1016,19 +1034,73 @@ You can change the file data storage backend with `PENPOT_FILE_DATA_BACKEND` env
 
 The `legacy-db` value is still accepted as a **read-only** alias for the payloads written by versions before 2.11.0: the backend reads them, but it no longer writes file data there. **If you upgrade a deployment with `PENPOT_FILE_DATA_BACKEND=legacy-db`, remove the variable (or set it to `db`) before the upgrade**: the backend reads `legacy-db` as `db` and logs a warning, so saves keep working, but remove the variable anyway so the deployment does not claim a read-only backend.
 
-This also comes with an additional feature that allows offload the "inactive" files on file storage backend and leaves the database only for the active files. To enable it, you should use the `enable-tiered-file-data-storage` flag and `db` as file data storage backend.
+Keep tiered offload paused during the 2.21.0 rollout, including manual `offload-file-data` runs. Before enabling it in a later rollout, verify that it skips metadata-only base revisions and follow the [upgrade runbook](https://github.com/penpot/penpot/blob/develop/operations/2.21.0-unified.md).
 
-```bash
-# Backend
-PENPOT_FLAGS: [...] enable-tiered-file-data-storage
-PENPOT_FILE_DATA_BACKEND: db
-```
+The offload job handles one file per run in a single transaction. It skips locked or deleted files and selects payload rows that have bytes in PostgreSQL and no deletion deadline on `file_data`. A system snapshot can still have a deadline on `file_change`. If a selected row changes or disappears before offload can attach the upload, or storage GC marks the upload first, offload leaves the PostgreSQL row alone.
 
-Once enabled, the offload job moves one file per run inside a single transaction: it locks the file row (skipping the run while the file is being edited) and migrates every live data row to the objects storage. You can follow it with `penpot_file_data_offload_rows_total` and `penpot_file_data_offload_bytes_total` (label `type="main|snapshot|fragment"`) and `penpot_file_data_offload_timing_ms` (label `result="ok|skip|error"`).
+If a valid `file-data` storage object receives a touch after it is marked for deletion, `storage-gc-touched` clears the touch without changing the deletion deadline. It skips already marked objects from other buckets.
+
+`penpot_file_data_offload_rows_total` and `penpot_file_data_offload_bytes_total` count only moves that commit (label `type="main|snapshot|fragment|revision"`). `penpot_file_data_offload_timing_ms` measures the run (label `result="ok|skip|error"`). A run can report `ok` even if individual rows lost eligibility or there was nothing to move.
+
+When upgrading from a version that does not coordinate file data writes with `storage-gc-touched`, stop and drain old runs of that job, including manual runs. Keep the job paused until every backend that can write file data to object storage and every worker that can run the job has been updated, and all old writes have finished. Turning off tiered offload alone does not stop direct writes when `PENPOT_FILE_DATA_BACKEND=storage`.
+
+#### Fragment cleanup
+
+`file_data_refs` stores derived references by payload. A missing row means the payload has no verified result; a published empty list means the index found no references of that type. Writers publish the `fragment_ids` of the final `main` payload in its write transaction, or invalidate the previous result. The index does not collect media IDs from `main`.
+
+By default, `file-data-refs-scheduler` runs hourly and queues an `index-file-data-refs` job for each `main`, snapshot or canonical revision payload without an index row, and for indexed history without a `media_complete` result. The scheduler also rediscovers old gaps after jobs fail or abort. It neither reads payloads nor needs pointer maps, the audit consumer or pending GC checks. For a large upgrade, use `disable-file-data-refs-scheduler` to pause automatic admission without pausing writers or jobs already queued for individual payloads. See the [upgrade runbook](https://github.com/penpot/penpot/blob/develop/operations/2.21.0-unified.md) for gradual admission.
+
+For snapshots, `fragment_ids` contains only pointers in the root and direct entries of `:pages-index`. `index-file-data-refs` reads individual fragment bodies for media without accumulating them. Only a direct internal `:fragment-not-found` from `fdata/load-pointer`, which also checks marked rows, permits a missing body; its explicit ID remains in the result. Storage failures, timeouts and invalid data prevent publication. For ordinary revisions, the index reads redo from the canonical payload in `file_data`, not `file_change.changes`. A metadata-only base revision has no references of its own; the index covers its snapshot separately. A missing ordinary revision blob prevents publication. The index does not authorize media cleanup.
+
+`file-snapshots-gc` runs daily and queues `purge-file-snapshot` for expired snapshots that no branch origin or base revision references. The deadline is in `file_change`. The purger checks those references again after locking history. It records its audit event with the deletion of the snapshot and its payload. A snapshot keeps protecting its references until the purge commits.
+
+The `file-change` consumer keeps cursor ID `5` and the `file-change-refs` metrics label. An effective save or actual snapshot purge registers a fragment check only if the file has unmarked fragments. It does this even when pointer maps are off. On lock contention it retries without advancing the cursor. The consumer does not queue jobs, and creating a snapshot or marking it for deletion does not request a check.
+
+With `enable-file-read-migration-gc-audit`, a `get-file` request that persists a migration and drops fragment references asks for a cleanup check. Ordinary reads, `304 Not Modified` responses, and migrations that do not persist or that keep all fragment references do not request one. The request still uses the existing audit event, which is written after the migration commits. An audit failure can lose the signal while leaving the migration in place. The response returns the published fragment references even when the audit flag is off.
+
+With `feature-fdata-pointer-map` enabled, hourly `file-gc-scheduler` queues due checks from `file_gc_pending`. `file-fragments-gc` requires an active file hierarchy, at least `PENPOT_FILE_CLEAN_DELAY` of inactivity (two days by default), and index coverage of `main` and retained history. A missing main payload or a retained snapshot without a canonical payload blocks marking. A check marks only unreferenced fragments and remains pending after an incomplete, failed or aborted attempt. It does not read blobs or request indexing.
+
+When pointer maps are enabled, `file-fragment-purge-scheduler` queues `purge-fragment` for fragments already marked for deletion. The mark remains valid if the file goes into the trash later; restore does not clear it. Each purge deletes only that marked row, touches any released storage reference, and records its audit event in the same transaction. Only storage GC removes bytes. The legacy `file-gc` job remains paused.
+
+#### File media cleanup
+
+`file-media-gc` checks `file_media_object` rows, not storage objects. Its file-scoped check reads the current `main` on demand and looks for the exact media ID anywhere in retained history, including history owned by another file. Retained snapshots protect their references until physical deletion. `media_complete = true` means the index established the full set of media references, including an empty set. A partial result (`false`) can prove a use, not absence. `NULL` means uncertified history or `main`, which has no persisted media index. Recertification does not discard existing fragment coverage.
+
+Media checks and marking are enabled by default. Uploads, clones, effective saves and actual snapshot purges can register checks. The checks use `PENPOT_FILE_CLEAN_DELAY` (two days by default), regardless of pointer maps. A media row itself must also be at least that old. The scheduler admits media checks only when the database physically contains one file. The worker checks again before committing; a second file, even in the trash, blocks new marking.
+
+A certified check sets `file_media_object.deleted_at` for all eligible rows in one transaction. The worker checks references and updates the media rows before taking the final file lock. If the file, scope or pending check changed, or the attempt is no longer valid, it rolls back. There is no cursor to resume. Set `disable-file-media-gc-mark` in `PENPOT_FLAGS` to keep only diagnostics, which sample up to 100 rows without writing. Set `disable-file-media-gc` to stop registering and running checks.
+
+The daily `purge-file-media-objects` job handles all due dates in bounded transactions, with current expiry and trash checks. It does not reread the design or its history. Neither flag pauses purge or undoes an existing deadline. `file-assets-gc` handles only thumbnails. A successful delete touches the released storage references but does not delete bytes: storage GC preserves shared objects while another row references them.
+
+`file-thumbnail-gc` runs by default, independently of pointer maps and file inactivity. Effective saves and every `create-file-thumbnail` publication register checks; the hourly `file-gc-scheduler` admits them. The worker marks an unmarked thumbnail only when its revision is below both the current file revision and the greatest unmarked thumbnail revision. This keeps the latest preview available while the current thumbnail is missing and preserves current or future revisions. `file-assets-gc` later purges expired thumbnail rows; storage GC removes bytes. Existing installations can seed older checks after the worker handover using the [upgrade runbook](https://github.com/penpot/penpot/blob/develop/operations/2.21.0-unified.md#hand-over-file-thumbnail-cleanup).
+
+#### Audit buffer retention
+
+Penpot stores full audit events from the backend and browser even when Nexus, Admin Console, and pointer maps are disabled. This lets the local `file-change-refs` consumer process file events. Keep writable workers and `enable-audit-log-gc` active: `audit-log-gc` removes full rows only after every registered full-row consumer has passed them. A stopped consumer can hold its position even after you disable it. The seven-day retention period applies only to telemetry copies, not to full rows.
+
+Monitor the size of `audit_log` and `penpot_audit_consumer_lag_events{destination="file-change-refs"}`. If the table keeps growing, check that cursor `5` and any other registered full-row cursors are advancing and that `audit-log-gc` is running. The lag gauge updates only after a successful consumer pass and caps its count at 10,000, so a flat value does not prove that consumption is keeping up.
+
+### File revision retention
+
+Penpot keeps new save revisions and their payloads while a file is active or can still be restored from the trash. A retained revision carries no deletion date: it follows the file. Sending the file to the trash marks the file, not its retained revisions; `purge-file` removes them when it permanently deletes the file. A manual version also follows the file, while an automatic version keeps its own retention. Restoring the file does not bring back a version already deleted. For data written before the upgrade, restore reconciles matching legacy deadlines, as described in the [upgrade runbook](https://github.com/penpot/penpot/blob/develop/operations/2.21.0-unified.md).
+
+Retention does not require a flag. `0160-ensure-file-change-kind-and-revision-uniqueness` retires legacy revisions without paired payloads and installs the snapshot quota index. For a stop-start upgrade, budget for the backfill, locks and index builds; the migration has no size guard. For large instances, follow the [2.21.0 upgrade runbook](https://github.com/penpot/penpot/blob/develop/operations/2.21.0-unified.md).
+
+The target accepts editor saves only through `update-file-v2`. The v1 `update-file` RPC rejects saves before writing, and v2 does not return a `:lagged` list. Keep `file-catch-up` off: this release does not certify revision redo for incremental recovery. A save using the `vern` from before a restore is rejected.
+
+Ordinary save revisions store the ordered accepted commits, including forward changes and commit metadata, but not the editor's undo operations. A base revision instead points to a snapshot and has a metadata-only payload. The default branch records the replay base; it does not prove that later revisions can be replayed.
 
 ### Autosave
 
 By default, Penpot stores manually saved versions indefinitely; these can be found in the History tab and can be renamed, restored, deleted, etc. Additionally, the default behavior of on-premise instances is to not keep automatic version history. This automatic behavior can be modified and adapted to each on-premise installation with the corresponding configuration.
+
+Starting in 2.21.0, the default branch can have only one snapshot (a saved copy) per revision. When you choose **Save version** again without changing the file, Penpot reuses an equivalent manual version without renaming it or opening History. A user version never changes owner or label. **Save version** can promote an equivalent automatic version to a manual one, subject to permissions and quota, and can also reuse an equivalent legacy administrative backup this way. Legacy administrative backups do not appear directly in History. If the snapshot at that revision differs from the current state, is marked for deletion or expired, or cannot be read, **Save version** reports a conflict and leaves it untouched.
+
+Restoring a version or repairing a file no longer saves a copy of its previous state. Existing versions and periodic snapshots remain available under the same retention rules. During a restore, the server reads the current revision and checks it again after locking the file. If another save advances the revision between those checks, the restore stops without overwriting the new edit. If there is no saved version of the state you are replacing, revision retention does not guarantee that you can restore it.
+
+A batch restore from the trash rejects the whole selection before applying any changes if a file or project it would reopen has reached its deadline. A file whose own mark differs from its project's mark stays in the trash and its deadline does not block reopening the project. Within an otherwise eligible selection, a file with confirmed missing, truncated or invalid required data stays in the trash and other files can still be restored. An unsupported format, unclassified storage error or interruption fails the whole batch.
+
+Once the file enters permanent purge, it cannot be restored. The purge also removes its media and thumbnails, even if those rows have no deletion date of their own. This does not change when a file becomes eligible for permanent purge or remove storage objects still referenced by another file. A media or thumbnail upload that finishes after the file was deleted cannot attach its object to the file. Storage cleanup handles the object if no other reference uses it.
 
 <p class="advice">
 You need to be very careful when configuring automatic versioning, as it can significantly impact the size of your database. If you configure automatic versioning, you'll need to monitor this impact; if you're unsure about this management, we recommend leaving the default settings and using manual versioning.
@@ -1307,9 +1379,7 @@ __Since version 2.0.0__
 - <code class="language-bash">enable-webhooks</code>: enables webhooks. More detail about this configuration in [webhooks section][6].
 - <code class="language-bash">enable-access-tokens</code>: enables access tokens. More detail about this configuration in [access tokens section][7].
 - <code class="language-bash">disable-google-fonts-provider</code>: disables the google fonts provider.
-- <code class="language-bash">disable-file-gc-scheduler</code>: stops scheduling new file-gc
-  maintenance jobs, which trim unreferenced file media and data fragments. Jobs already
-  queued still run.
+- <code class="language-bash">disable-file-gc-scheduler</code>: stops cron submissions of `file-gc-scheduler`, which admits due fragment, media and thumbnail checks. Queued jobs, manual submissions and running attempts are not stopped.
 - <code class="language-bash">enable-link-preview</code>: enables Open Graph link previews for shared links.
   File names and dashboard thumbnails become readable by anyone holding the link, so only enable
   it if you accept that trade-off. More detail in the [link previews page][9].

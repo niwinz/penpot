@@ -358,7 +358,8 @@
   [schema]
   (with-schema schema #(migrate % #{uniqueness-step})))
 
-(t/deftest the-snapshot-writer-reuses-a-manual-version-classified-by-0160
+(defn- check-upgraded-snapshot-writer
+  [label named-revision]
   (with-pre-0160-schema
     (fn [conn schema]
       (let [file-id     (uuid/next)
@@ -379,18 +380,30 @@
         (db/insert! conn :file-data
                     {:id snapshot-id :file-id file-id :type "snapshot"
                      :backend "db" :data (blob/encode (:data file))})
-        (run-0160 schema)
-        (let [before (get-0160-state conn)
-              result (db/tx-run! conn
-                                 (fn [cfg]
-                                   (db/exec-one! cfg ["SELECT id FROM file WHERE id = ? FOR UPDATE" file-id])
-                                   (fsnap/create cfg file {:created-by "user"
-                                                           :profile-id profile-id
-                                                           :label "Try to save the same state"})))]
-          (t/is (= [[snapshot-id 1]] (mapv (juxt :id :kind) (:rows before))))
-          (t/is (= {:id snapshot-id :snapshot-result :existing :label "Manual version"}
-                   (select-keys result [:id :snapshot-result :label])))
-          (t/is (= before (get-0160-state conn))))))))
+        (let [revision-id (when named-revision (seed-change conn file-id {:kind 2}))]
+          (run-0160 schema)
+          (db/update! conn :file-change {:label label} {:file-id file-id :id snapshot-id})
+          (when revision-id
+            (db/update! conn :file-change {:label named-revision} {:file-id file-id :id revision-id}))
+          (let [before (get-0160-state conn)
+                result (db/tx-run! conn
+                                   (fn [cfg]
+                                     (db/exec-one! cfg ["SELECT id FROM file WHERE id = ? FOR UPDATE" file-id])
+                                     (fsnap/create cfg file {:created-by "user"
+                                                             :profile-id profile-id
+                                                             :label "Try to save the same state"})))]
+            (t/is (= (cond-> {snapshot-id 1} revision-id (assoc revision-id 2))
+                     (into {} (map (juxt :id :kind)) (:rows before))))
+            (t/is (= {:id snapshot-id :snapshot-result :existing}
+                     (select-keys result [:id :snapshot-result])))
+            (t/is (= label (:label result)))
+            (t/is (= before (get-0160-state conn)))))))))
+
+(t/deftest the-snapshot-writer-reuses-a-manual-version-classified-by-0160
+  (check-upgraded-snapshot-writer "Manual version" nil))
+
+(t/deftest the-snapshot-writer-reuses-an-unnamed-version-alongside-a-named-revision
+  (check-upgraded-snapshot-writer nil "Named revision"))
 
 (defn- rejected-sqlstate
   [f]
@@ -505,7 +518,9 @@
                         (let [timestamp (:now (db/exec-one! conn ["SELECT clock_timestamp() AS now"]))
                               {:keys [chunk poison]} (gc-touched/get-chunk conn timestamp)]
                           (t/is (empty? poison))
-                          (t/is (= [1 1] (gc-touched/process-chunk cfg chunk))))))
+                          (t/is (= #{shared unshared} (into #{} (map :id) chunk)))
+                          (t/is (= [1 1] (gc-touched/process-chunk
+                                          (assoc cfg ::gc-touched/timestamp timestamp) chunk))))))
           (let [objects (into {} (map (juxt :id identity)) (:storage (get-0160-state conn)))]
             (t/is (some? (get-in objects [unshared :deleted-at])))
             (t/is (nil? (get-in objects [shared :deleted-at])))

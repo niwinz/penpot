@@ -593,7 +593,19 @@
    {:name "0176-remove-deletion-coordination"
     :fn (mg/resource "app/migrations/sql/0176-remove-deletion-coordination.sql")}
    {:name "0177-add-postgres-job-attempts"
-    :fn (mg/resource "app/migrations/sql/0177-add-postgres-job-attempts.sql")}])
+    :fn (mg/resource "app/migrations/sql/0177-add-postgres-job-attempts.sql")}
+
+   {:name "0178-add-file-data-refs"
+    :fn (mg/resource "app/migrations/sql/0178-add-file-data-refs.sql")}
+
+   {:name "0179-add-file-gc-pending"
+    :fn (mg/resource "app/migrations/sql/0179-add-file-gc-pending.sql")}
+
+   {:name "0180-reset-legacy-file-data-deletion-marks"
+    :fn (mg/resource "app/migrations/sql/0180-reset-legacy-file-data-deletion-marks.sql")}
+
+   {:name "0182-add-file-data-media-coverage"
+    :fn (mg/resource "app/migrations/sql/0182-add-file-data-media-coverage.sql")}])
 
 (defn apply-migrations!
   [pool name migrations]

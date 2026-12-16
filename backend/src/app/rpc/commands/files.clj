@@ -209,7 +209,9 @@
                                :file-id id)
 
           file (-> (bfc/get-file cfg id
-                                 :project-id project-id)
+                                 :project-id project-id
+                                 :return-published-fragments true
+                                 :track-removed-fragments (contains? cf/flags :file-read-migration-gc-audit))
                    (assoc :permissions perms)
                    (check-version!))]
 
@@ -236,7 +238,13 @@
 
         ;; The storage pointer is internal bookkeeping: it never leaves the
         ;; backend in a response.
-        (bfc/file->response file)))))
+        (bfc/file->response file)
+
+        (if (::bfc/fragment-gc-needed (meta file))
+          (vary-meta file #(-> %
+                               (dissoc ::bfc/fragment-gc-needed)
+                               (assoc-in [::audit/context :fragment-gc-needed] true)))
+          file)))))
 
 ;; --- COMMAND QUERY: get-file-fragment (by id)
 
@@ -253,42 +261,65 @@
    [:fragment-id ::sm/uuid]
    [:share-id {:optional true} ::sm/uuid]])
 
-(defn- get-file-fragment
-  "Read one fragment of a file for the client that holds its pointer.
-  The direct RPC serves only unmarked rows. A scoped read can include a
-  marked fragment only after verifying that it belongs to the current
-  data of a deleted dependency."
-  [cfg file-id fragment-id & {:keys [include-deleted?]}]
-  ;; Resolve through the file data backend: a fragment can live on cold
-  ;; storage, and reading its row directly would hand `nil` to `blob/decode`.
-  ;; Only the public fields leave the backend: the row also carries the
-  ;; internal storage pointer and the backend metadata.
-  (when-let [row (db/get cfg :file-data {:file-id file-id
-                                         :id fragment-id
-                                         :type "fragment"}
-                         {::db/remove-deleted (not include-deleted?)})]
-    (let [fragment (->> row
-                        (feat.fdata/resolve-file-data cfg)
-                        (feat.fdata/decode-file-data cfg))]
-      (select-keys fragment (sm/keys schema:file-fragment)))))
+(defn- resolve-file-fragment
+  "Resolve an authorized row through its storage backend and keep only
+  the public response fields."
+  [cfg row]
+  (let [fragment (->> row
+                      (feat.fdata/resolve-file-data cfg)
+                      (feat.fdata/decode-file-data cfg))]
+    (select-keys fragment (sm/keys schema:file-fragment))))
 
-(defn- check-fragment-scope
-  "Checks that the fragment is reachable from the pages authorized by
-  the share-link. Raises a :not-found exception if the fragment is not reachable.
-  Only the fragments of the link's pages are authorized: root-level pointers
-  (such as the file's components) never pass."
+(defn- legacy-fragment-in-scope?
   [cfg file-id fragment-id pages]
-  (let [fdata (-> (bfc/get-file cfg file-id :read-only? true)
-                  (get :data)
-                  (select-keys [:pages-index])
-                  (update :pages-index select-keys pages))]
-    (when-not (contains? (feat.fdata/get-used-pointer-ids fdata) fragment-id)
+  (try
+    (let [data (-> (bfc/get-file cfg file-id :read-only? true :throw-if-not-exists? false)
+                   :data
+                   (select-keys [:pages-index])
+                   (update :pages-index select-keys pages))]
+      (contains? (feat.fdata/get-used-pointer-ids data) fragment-id))
+    (catch clojure.lang.ExceptionInfo cause
+      (let [code (:code (ex-data cause))]
+        (if (contains? #{:pointer-without-file-id :invalid-pointer-metadata :unsupported-blob-version} code)
+          (do
+            (l/wrn :hint "cannot verify share link fragment scope"
+                   :file-id file-id
+                   :code code)
+            false)
+          (throw cause))))))
+
+(defn- fragment-in-scope?
+  "Check a share link against the stored identity. Untagged rows must
+  still be referenced by the current file on an authorized page."
+  [cfg {:keys [id file-id metadata]} pages]
+  (let [metadata (feat.fdata/decode-fragment-metadata metadata)
+        legacy?  (or (nil? metadata)
+                     (and (map? metadata)
+                          (not (contains? metadata :kind))
+                          (not (contains? metadata :page-id))))]
+    (if legacy?
+      (legacy-fragment-in-scope? cfg file-id id pages)
+      (let [{:keys [kind page-id]} metadata]
+        (and (= :page kind)
+             (uuid? page-id)
+             (contains? pages page-id)
+             ;; A share link can still exist while its file is in trash.
+             (some? (bfc/get-minimal-file cfg file-id ::db/throw-if-not-exists false)))))))
+
+(defn- get-share-link-fragment
+  [cfg where pages]
+  (let [row (db/get* cfg :file-data (assoc where :deleted-at nil))]
+    ;; A missing or marked row must look like a row outside the scope.
+    (if (and row (fragment-in-scope? cfg row pages))
+      row
       (ex/raise :type :not-found
                 :code :object-not-found
-                :hint "object not found"))))
+                :hint "not found"))))
 
 (sv/defmethod ::get-file-fragment
-  "Retrieve a file fragment by its ID. Only authenticated users."
+  "Retrieve an unmarked file fragment with file read access or a share
+  link that allows its page. Internal maintenance may still read marked
+  fragments until they are purged."
   {::doc/added "1.17"
    ::rpc/auth false
    ::sm/params schema:get-file-fragment
@@ -297,10 +328,12 @@
   (db/run! cfg (fn [cfg]
                  (let [perms (perms/get-file-read-permissions cfg profile-id file-id share-id)]
                    (check-read-permissions! perms)
-                   (when (= :share-link (:type perms))
-                     (check-fragment-scope cfg file-id fragment-id (:pages perms)))
-                   (-> (get-file-fragment cfg file-id fragment-id)
-                       (rph/with-http-cache long-cache-duration))))))
+                   (let [where {:file-id file-id :id fragment-id :type "fragment"}
+                         row   (if (= :share-link (:type perms))
+                                 (get-share-link-fragment cfg where (:pages perms))
+                                 (db/get cfg :file-data where))]
+                     (-> (resolve-file-fragment cfg row)
+                         (rph/with-http-cache long-cache-duration)))))))
 
 ;; --- COMMAND QUERY: get-project-files
 
@@ -891,9 +924,11 @@
                                                                 :load-migrations? false)]
                                    (when-not (contains? (feat.fdata/get-used-pointer-ids (:data file)) fragment-id)
                                      (ex/raise :type :not-found :code :object-not-found :hint "not found"))
-                                   (-> (get-file-fragment cfg library-id fragment-id
-                                                          :include-deleted? (some? (:deleted-at dependency)))
-                                       (rph/with-header "cache-control" "no-store"))))))
+                                   (let [row (db/get cfg :file-data
+                                                     {:file-id library-id :id fragment-id :type "fragment"}
+                                                     {::db/remove-deleted (nil? (:deleted-at dependency))})]
+                                     (-> (resolve-file-fragment cfg row)
+                                         (rph/with-header "cache-control" "no-store")))))))
 
 ;; --- COMMAND QUERY: Files that use this File library
 
@@ -1558,8 +1593,9 @@
             FROM storage_object AS so
             JOIN refs ON refs.id = so.id
            WHERE so.deleted_at IS NOT NULL
+             AND so.status = 'valid'
            ORDER BY so.id
-           FOR UPDATE OF so
+           FOR UPDATE OF so NOWAIT
         )
    UPDATE storage_object AS so
        SET deleted_at = null
@@ -1571,10 +1607,8 @@
   ;; Equality is a compatibility heuristic, not proof of ancestry: it can
   ;; also clear an independent mark that happens to have the same deadline.
   (let [ids (db/create-array conn "uuid" file-ids)]
-    ;; Match the metadata → payload lock order.
+    ;; Match the history metadata → payload lock order used by purge.
     (db/exec-one! conn ["UPDATE file_change SET deleted_at = NULL, updated_at = now()
-                         WHERE file_id = ANY(?::uuid[]) AND deleted_at = ?" ids deadline])
-    (db/exec-one! conn ["UPDATE file_data SET deleted_at = NULL
                          WHERE file_id = ANY(?::uuid[]) AND deleted_at = ?" ids deadline])
     (db/exec-one! conn ["UPDATE file_media_object SET deleted_at = NULL
                          WHERE file_id = ANY(?::uuid[]) AND deleted_at = ?" ids deadline])
@@ -1585,45 +1619,21 @@
     (db/exec-one! conn ["UPDATE file SET deleted_at = NULL, has_media_trimmed = false
                          WHERE id = ANY(?::uuid[]) AND deleted_at = ?" ids deadline])))
 
-(defn- restore-matching-file-groups
-  [conn groups]
-  (doseq [[deadline file-ids] groups]
-    (restore-root-file-marks conn file-ids deadline)))
-
 (defn restore-matching-file-marks
-  "Clear file and descendant marks equal to deadline and revive live storage
-  references. The caller must select authorized files, stop at independently
-  marked branches, and lock their hierarchy and file rows before calling.
-  Pass all file IDs and additional live storage references in one call to
-  lock storage objects in UUID order."
+  "Clear matching file and legacy descendant marks, excluding file_data,
+  and revive valid storage objects referenced by live rows. The caller must select authorized files,
+  stop at independently marked branches, and lock their hierarchy and file
+  rows before calling. Lock marked storage objects in UUID order without
+  waiting; contention aborts the caller's transaction."
   ([conn file-ids deadline]
    (restore-matching-file-marks conn file-ids deadline []))
   ([conn file-ids deadline storage-ids]
    (when (seq file-ids)
-     (restore-matching-file-groups conn [[deadline file-ids]]))
+     (restore-root-file-marks conn file-ids deadline))
    (when (or (seq file-ids) (seq storage-ids))
-     (db/exec-one! conn [sql:restore-storage-objects
-                         (db/create-array conn "uuid" file-ids)
-                         (db/create-array conn "uuid" storage-ids)]))))
-
-(defn- restore-root-marks
-  [conn project-ids file-ids]
-  (let [projects (db/create-array conn "uuid" project-ids)
-        files    (db/create-array conn "uuid" file-ids)
-        rows     (db/exec! conn ["SELECT f.id, CASE WHEN p.id = ANY(?::uuid[])
-                                                      THEN p.deleted_at ELSE f.deleted_at END AS deadline
-                                    FROM file AS f JOIN project AS p ON p.id = f.project_id
-                                   WHERE f.id = ANY(?::uuid[])
-                                    ORDER BY f.id FOR UPDATE OF f NOWAIT"
-                                 projects files])]
-    (restore-matching-file-groups
-     conn
-     (->> rows
-          (filter :deadline)
-          (group-by :deadline)
-          (sort-by key)
-          (mapv (fn [[deadline group]] [deadline (mapv :id group)]))))
-    (mapv :id rows)))
+     (lifecycle/lock-rows db/exec-one! conn [sql:restore-storage-objects
+                                             (db/create-array conn "uuid" file-ids)
+                                             (db/create-array conn "uuid" storage-ids)]))))
 
 (def ^:private sql:restore-projects
   "UPDATE project SET deleted_at = null WHERE id = ANY(?::uuid[])")
@@ -1664,7 +1674,7 @@
 (defn- lock-restore-scope
   [conn team-id ids]
   (lifecycle/lock-live-team conn team-id)
-  (db/exec! conn [sql:lock-restore-order-projects team-id ids])
+  (lifecycle/lock-rows db/exec! conn [sql:lock-restore-order-projects team-id ids])
   (let [locked  (lifecycle/lock-rows db/exec! conn [sql:lock-restore-scope team-id ids])
         current (db/exec! conn [sql:restore-scope team-id ids])]
     (when-not (= locked current)
@@ -1673,14 +1683,56 @@
                 :hint "the selected files or their paths changed"))
     current))
 
+(defn- restore-recoverable-file
+  [{:keys [::db/conn] :as cfg} {:keys [id file-deleted-at project-deleted-at]}]
+  (jobs/heartbeat cfg)
+  (let [sp (db/savepoint conn "restore_deleted_file")]
+    ;; The project remains marked until all candidates have been checked.
+    ;; Revive the candidate's storage before reading.
+    (restore-matching-file-marks conn [id] (or project-deleted-at file-deleted-at))
+    (let [restored? (try
+                      (let [main (db/get* conn :file-data {:file-id id :id id}
+                                          {::sql/columns [:type :backend :deleted_at]
+                                           ::db/remove-deleted false})]
+                        ;; A present canonical row must be live after reconciling
+                        ;; inherited marks. Only its absence permits a legacy read.
+                        (when (or (nil? main)
+                                  (and (= "main" (:type main))
+                                       (some? (:backend main))
+                                       (not= "legacy-db" (:backend main))
+                                       (nil? (:deleted-at main))))
+                          (let [cfg            (assoc cfg ::feat.fdata/trash-restore true)
+                                {:keys [data]} (bfc/get-file cfg id :migrate? false :load-migrations? false)]
+                            (when (map? data)
+                              (feat.fdata/validate-restore-fragments cfg id data
+                                                                     :heartbeat #(jobs/heartbeat cfg))
+                              true))))
+                      (catch clojure.lang.ExceptionInfo cause
+                        (when-not (contains? #{:fragment-not-found :invalid-fragment-payload
+                                               :invalid-fragment-position :fragment-identity-mismatch
+                                               :pointer-without-file-id :invalid-pointer-metadata
+                                               :foreign-snapshot-fragment
+                                               :missing-storage-object :filesystem-object-does-not-exists
+                                               :truncated-blob}
+                                             (:code (ex-data cause)))
+                          (throw cause))))]
+      (when-not restored?
+        (db/rollback! conn sp))
+      (db/release! conn sp)
+      restored?)))
+
+(defn- independently-marked-file?
+  [{:keys [file-deleted-at project-deleted-at]}]
+  (and file-deleted-at project-deleted-at
+       (not= file-deleted-at project-deleted-at)))
+
 (defn- check-restore-deadlines
-  [_conn scope]
+  [scope]
   (deadlines/check-restore-deadlines
    (ct/now)
-   (mapcat (fn [{:keys [file-deleted-at project-deleted-at]}]
+   (mapcat (fn [{:keys [file-deleted-at project-deleted-at] :as entry}]
              (cond-> [project-deleted-at]
-               (not (and file-deleted-at project-deleted-at
-                         (not= file-deleted-at project-deleted-at)))
+               (not (independently-marked-file? entry))
                (conj file-deleted-at)))
            scope)))
 
@@ -1705,46 +1757,37 @@
   (db/exec-one! conn [sql:keep-unselected-files-in-trash project-ids file-ids]))
 
 (defn- restore-selection
-  [{:keys [::db/conn]} scope _generation]
+  [{:keys [::db/conn] :as cfg} scope]
   (let [scope         (filterv #(or (:file-deleted-at %) (:project-deleted-at %)) scope)
-        root-projects (into #{} (comp (filter :project-deleted-at) (map :project-id)) scope)
-        selected      (into #{} (map :id) scope)
-        restorable    (filterv #(or (nil? (:project-deleted-at %))
-                                    (nil? (:file-deleted-at %))
-                                    (= (:file-deleted-at %) (:project-deleted-at %)))
-                               scope)
-        file-ids      (into #{} (map :id) restorable)]
+        independent   (filterv independently-marked-file? scope)
+        restored      (into [] (comp (remove independently-marked-file?)
+                                     (filter #(restore-recoverable-file cfg %))) scope)
+        root-projects (into #{} (comp (filter :project-deleted-at) (map :project-id))
+                            (concat independent restored))
+        file-ids      (into #{} (map :id) restored)]
     (when (seq root-projects)
       (keep-unselected-files-in-trash conn
                                       (db/create-array conn "uuid" root-projects)
-                                      (db/create-array conn "uuid" selected)))
-    (let [ids (when (seq file-ids)
-                (restore-root-marks conn root-projects file-ids))]
-      ;; Lock all referenced storage objects together in UUID order.
-      (when (seq ids)
-        (db/exec-one! conn [sql:restore-storage-objects
-                            (db/create-array conn "uuid" ids)
-                            (db/create-array conn "uuid" [])])))
-    (when (seq root-projects)
+                                      (db/create-array conn "uuid" file-ids))
       (restore-projects conn root-projects))
     file-ids))
 
 (defn apply-restore-order
   "Recheck a queued restore and restore the selection in the caller's
    transaction. Keep unselected siblings in the trash in the same commit."
-  [{:keys [::db/conn] :as cfg} job-id {:keys [profile-id team-id selection]}]
+  [{:keys [::db/conn] :as cfg} _job-id {:keys [profile-id team-id selection]}]
   (let [file-ids (into #{} (map :id) selection)
         ids      (db/create-array conn "uuid" file-ids)
         current  (lock-restore-scope conn team-id ids)]
     (teams/check-edition-permissions! conn profile-id team-id)
-    (check-restore-deadlines conn current)
+    (check-restore-deadlines current)
     (when-not (and (= (count selection) (count current))
                    (every? true? (map same-restore-scope? selection current)))
       (ex/raise :type :validation
                 :code :restore-scope-changed
                 :hint "the selected files or their paths changed"))
     (if (seq file-ids)
-      (restore-selection cfg current job-id)
+      (restore-selection cfg current)
       #{})))
 
 (def ^:private schema:restore-deleted-team-files
@@ -1790,9 +1833,9 @@
             (ex/raise :type :internal :code :restore-job-failed :hint "the restore did not complete")))))))
 
 (sv/defmethod ::restore-deleted-team-files
-  "Restores the specified files and their projects on the team. Unselected
-  files remain in the trash.
-  Rejects the selection if an object being restored has reached its deadline."
+  "Restore selected files and their projects through a durable job.
+  Reject an expired selection before restoring anything. Leave files with
+  missing or damaged data in the trash and return only restored file IDs."
   {::doc/added "2.13"
    ::sse/stream? true
    ::sm/params schema:restore-deleted-team-files}

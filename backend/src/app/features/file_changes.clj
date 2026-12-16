@@ -5,12 +5,17 @@
 ;; Copyright (c) KALEIDOS SUBSIDIARY SL
 
 (ns app.features.file-changes
-  "The kinds of the rows of the `file_change` table.
+  "`file_change.kind` identifies a snapshot or a revision. The label is a name, not a type.
 
-  A snapshot is the state of a file at a point: it has a label and its
-  data lives in `file_data` (old `legacy-db` payloads live in
-  `file_change.data`). A revision has no label and records either the
-  changes from a save or the snapshot that establishes a base.")
+  A snapshot stores the state of a file at a point in time. Its payload
+  lives in `file_data`. A revision records either commits from a save or
+  the snapshot that establishes a base.")
+
+(def sql:unreferenced-snapshot
+  "NOT EXISTS (SELECT 1 FROM file_branch b
+                WHERE b.file_id = c.file_id AND b.parent_change_id = c.id)
+   AND NOT EXISTS (SELECT 1 FROM file_change r
+                    WHERE r.file_id = c.file_id AND r.base_snapshot_id = c.id)")
 
 (def snapshot-kind
   "The kind of a snapshot row."

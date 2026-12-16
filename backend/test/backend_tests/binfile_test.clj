@@ -36,6 +36,7 @@
    [app.storage :as sto]
    [app.storage.tmp :as tmp]
    [app.tasks.file-purge-data :as purge-data]
+   [app.util.pointer-map :as pmap]
    [backend-tests.helpers :as th]
    [backend-tests.storage-test :as stt]
    [clojure.data.json :as json]
@@ -46,6 +47,7 @@
    [datoteka.io :as io]
    [yetti.response :as yres])
   (:import
+   com.github.luben.zstd.ZstdInputStream
    java.io.ByteArrayInputStream
    java.io.ByteArrayOutputStream
    java.io.DataInputStream
@@ -690,6 +692,41 @@
       (t/is (every? uuid? (:file-ids result)))
       ;; No external libraries in simple case - resolution should be empty
       (t/is (= {} (:resolution result))))))
+
+(t/deftest import-binfile-v3-writes-own-fragments-with-pointer-map
+  (binding [cf/flags (conj cf/flags :feature-fdata-pointer-map)]
+    (let [profile (th/create-profile* 1)
+          source  (prepare-simple-file profile)
+          output  (tmp/tempfile :suffix ".zip")]
+      (v3/export-files! (assoc th/*system*
+                               ::bfc/file-ids #{(:id source)}
+                               ::bfc/export-type :detach-libraries
+                               ::bfc/output (io/output-stream output)))
+      (let [cfg      (bfc/import-cfg th/*system*
+                                     {:project-id (:default-project-id profile)
+                                      :profile-id (:id profile)
+                                      :team {:id (:default-team-id profile)}
+                                      :input output})
+            result   (v3/import-files! cfg)
+            file-id  (first (:file-ids result))
+            data     (:data (bfc/get-file th/*system* file-id :migrate? false))
+            pointers (vals (:pages-index data))
+            ids      (fdata/get-used-pointer-ids data)
+            rows     (fn [id]
+                       (into #{} (map :id)
+                             (th/db-query :file-data {:file-id id :type "fragment"})))]
+        (t/is (not= (:id source) file-id))
+        (t/is (= 3 (count pointers)))
+        (t/is (every? pmap/pointer-map? pointers))
+        (t/is (= #{file-id} (into #{} (map (comp :file-id meta)) pointers)))
+        (t/is (every? (fn [[page-id pointer]]
+                        (and (= {:kind :page :page-id page-id} (select-keys (meta pointer) [:kind :page-id]))
+                             (= {:kind "page" :page-id (str page-id)}
+                                (-> (th/db-get :file-data {:file-id file-id :id (pmap/get-id pointer)})
+                                    :metadata db/decode-json-pgobject))))
+                      (:pages-index data)))
+        (t/is (= ids (rows file-id)))
+        (t/is (not-any? (rows (:id source)) ids))))))
 
 (t/deftest export-binfile-preserves-public-uri-subpath
   (let [profile (th/create-profile* 1)
@@ -2981,6 +3018,38 @@
        :object mobj}])
 
     (dissoc file :data)))
+
+(def ^:private legacy-media-columns
+  #{:id :file-id :created-at :deleted-at :name :width :height :mtype
+    :media-id :thumbnail-id :is-local})
+
+(t/deftest v1-export-keeps-the-legacy-media-insert-contract
+  (let [file   (prepare-file-with-media (th/create-profile* 1))
+        output (tmp/tempfile :suffix ".penpot")]
+    (v1/export-files! (assoc th/*system* ::bfc/file-ids #{(:id file)}) output)
+    (binding [v1/*position* (atom 0)]
+      (with-open [input (io/input-stream output)]
+        (t/is (= :v1 (v1/read-header! input)))
+        (with-open [input (DataInputStream. (ZstdInputStream. input))]
+          (t/is (= :v1/metadata (v1/read-label! input)))
+          (v1/read-obj! input)
+          (t/is (= :v1/files (v1/read-label! input)))
+          (v1/read-obj! input)
+          (let [[media :as rows] (v1/read-obj! input)]
+            (t/is (= 1 (count rows)))
+            (t/is (uuid? (:media-id media)))
+            (t/is (every? legacy-media-columns (keys media)))))))))
+
+(t/deftest v3-export-keeps-the-legacy-media-insert-contract
+  (let [file    (prepare-file-with-media (th/create-profile* 1))
+        media   (first (th/db-query :file-media-object {:file-id (:id file)}))
+        output  (export-file file)
+        path    (str "files/" (:id file) "/media/" (:id media) ".json")]
+    (with-open [zip   (ZipFile. (.toFile ^java.nio.file.Path output))
+                input (.getInputStream zip (.getEntry zip path))]
+      (let [decoded (v3/decode-media (json/read-str (slurp input) :key-fn cjson/read-kebab-key))]
+        (t/is (= (:media-id media) (:media-id decoded)))
+        (t/is (every? legacy-media-columns (keys decoded)))))))
 
 (t/deftest import-rejects-oversized-object
   ;; import must reject storage objects exceeding default-max-binary-entry-size

@@ -754,8 +754,8 @@
           props    (:props (first outcomes))]
       (t/is (= "cancelled" (:status (job-row job-id))))
       (t/is (empty? (project-files (:default-project-id profile))))
-      (t/is (nil? (th/db-exec-one!
-                   ["SELECT id FROM upload_session WHERE id = ?" upload])))
+      (t/is (some? (:deleted-at (th/db-exec-one!
+                                 ["SELECT deleted_at FROM upload_session WHERE id = ?" upload]))))
       (t/is (= 1 (count outcomes)))
       (t/is (= job-id (:job-id props)))
       (t/is (nil? (:version props)))
