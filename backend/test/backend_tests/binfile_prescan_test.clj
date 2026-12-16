@@ -132,6 +132,38 @@
            (t/is (= [:accepted :mismatch] @reads))
            (t/is (= 1 (count (get-in @bfc/*state* [:input-cache file-id :media])))))))))
 
+(defn- get-duplicate-media-error
+  [first-original second-original]
+  (let [file-id  (uuid/next)
+        media-id (uuid/next)
+        cfg      {::v3/manifest {:files [{:id file-id}]}
+                  ::v3/entries-index {:media {(str file-id)
+                                              [{:id media-id :entry first-original}
+                                               {:id media-id :entry second-original}]}}}]
+    (binding [bfc/*state* (volatile! {})]
+      (with-redefs-fn {#'v3/read-entry
+                       (fn [_ _ object-id]
+                         {:id media-id :media-id object-id})
+                       #'v3/decode-media identity
+                       #'v3/validate-media identity}
+        #(try
+           (@#'v3/read-storage-references cfg)
+           nil
+           (catch clojure.lang.ExceptionInfo cause
+             (select-keys (ex-data cause) [:type :code])))))))
+
+(t/deftest prescan-rejects-a-repeated-media-id-with-the-same-original
+  (let [original (uuid/next)]
+    (t/is (= {:type :validation :code :inconsistent-penpot-file}
+             (get-duplicate-media-error original original)))))
+
+(t/deftest prescan-rejects-a-repeated-media-id-with-different-originals
+  (let [first-original  (uuid/next)
+        second-original (uuid/next)]
+    (t/is (= {:type :validation :code :inconsistent-penpot-file}
+             (get-duplicate-media-error first-original second-original)
+             (get-duplicate-media-error second-original first-original)))))
+
 (t/deftest prescan-validates-thumbnail-before-checking-its-identity
   (let [file-id (uuid/next)
         cfg {::v3/manifest {:files [{:id file-id}]}

@@ -510,6 +510,8 @@ The importer reads each JSON entry it uses as one UTF-8 value followed only by J
 
 File media references are stored at `files/{file-id}/media/{media-id}.json`.
 
+The v3 reader rejects more than one accepted media entry with the same UUID in a single file, even when the entries point to the same original. It checks UUID identity rather than ZIP path spelling, before uploading objects to Storage. An older archive can still reuse a media UUID across different files.
+
 An export writes a media reference under each file that uses the image, including images used only by a library color or a catalog entry. Each file has its own media IDs, but rows in several files can point to the same binary object in `objects/`.
 
 Penpot can recover an exact image reference from another readable file, even if there is no library link. A current member of the same live, visible team can recover the image from a file marked for deletion when its project is live. This does not grant access to the marked design or change its deletion state.

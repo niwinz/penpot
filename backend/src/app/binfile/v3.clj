@@ -859,23 +859,23 @@
   [{:keys [::entries-index] :as cfg} file-id]
   (if (contains? (get-in @bfc/*state* [:input-cache file-id]) :media)
     (get-in @bfc/*state* [:input-cache file-id :media])
-    (->> (get-in entries-index [:media (str file-id)])
-         (reduce (fn [result {:keys [id entry]}]
-                   (when (::pre-scan cfg)
-                     (tap-progress cfg {:section :manifest}))
-                   (let [object (read-decoded-entry cfg entry decode-media validate-media)
-                         object (-> object
-                                    (assoc :file-id file-id)
-                                    (update :created-at default-now)
-                                    ;; FIXME: this is set default to true for
-                                    ;; setting a value, this prop is no longer
-                                    ;; relevant;
-                                    (assoc :is-local true))]
-                     (if (= id (:id object))
-                       (conj result object)
-                       result)))
-                 [])
-         (not-empty))))
+    (let [rows (reduce (fn [result {:keys [id entry]}]
+                         (when (::pre-scan cfg)
+                           (tap-progress cfg {:section :manifest}))
+                         (let [object (read-decoded-entry cfg entry decode-media validate-media)]
+                           (if (= id (:id object))
+                             (conj result (-> object
+                                              (assoc :file-id file-id :is-local true)
+                                              (update :created-at default-now)))
+                             result)))
+                       []
+                       (get-in entries-index [:media (str file-id)]))]
+      ;; Different ZIP paths can identify the same decoded media UUID.
+      (when (not= (count rows) (count (into #{} (map :id) rows)))
+        (ex/raise :type :validation
+                  :code :inconsistent-penpot-file
+                  :hint "the archive has duplicate media entries for a file"))
+      (not-empty rows))))
 
 (defn- read-file-colors
   [{:keys [::bfc/input ::entries-index] :as cfg} file-id]
