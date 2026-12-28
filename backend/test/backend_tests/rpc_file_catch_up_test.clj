@@ -443,6 +443,7 @@
                  (save-marked-rename ctx 2 "Own"))]
     (th/insert-history {:file-id file-id :revn 2 :kind fchanges/snapshot-kind})
     (th/insert-history {:file-id file-id :revn 3 :kind fchanges/snapshot-kind :label "Snapshot"})
+    (th/db-update! :file-change {:label "Named revision"} {:file-id file-id :id remote})
     (t/is (= {:revn 3 :id own-id}
              (get-in (catch-up ctx 1 :until 2 :confirm-id own-id)
                      [:result :confirmed-row])))

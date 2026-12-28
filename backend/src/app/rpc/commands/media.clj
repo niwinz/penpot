@@ -14,6 +14,7 @@
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
+   [app.features.file-gc-pending :as pending]
    [app.features.file-lifecycle :as lifecycle]
    [app.loggers.audit :as-alias audit]
    [app.media :as media]
@@ -192,6 +193,7 @@
                                      :has-media-trimmed false}
                                     {:id file-id}
                                     {::db/return-keys false})
+                        (pending/register-media conn file-id (ct/now))
                         [mobj team-id])))))))
 
 ;; --- Create File Media Object (from URL)
@@ -247,16 +249,18 @@
     (files/check-read-permissions! conn profile-id (:file-id mobj))
     (lifecycle/lock-live-file-path conn file-id)
     (files/check-edition-permissions! conn profile-id file-id)
-    (db/insert! conn :file-media-object
-                {:id (uuid/next)
-                 :file-id file-id
-                 :is-local is-local
-                 :name (:name mobj)
-                 :media-id (:media-id mobj)
-                 :thumbnail-id (:thumbnail-id mobj)
-                 :width  (:width mobj)
-                 :height (:height mobj)
-                 :mtype  (:mtype mobj)})))
+    (let [cloned (db/insert! conn :file-media-object
+                             {:id (uuid/next)
+                              :file-id file-id
+                              :is-local is-local
+                              :name (:name mobj)
+                              :media-id (:media-id mobj)
+                              :thumbnail-id (:thumbnail-id mobj)
+                              :width  (:width mobj)
+                              :height (:height mobj)
+                              :mtype  (:mtype mobj)})]
+      (pending/register-media conn file-id (:created-at cloned))
+      cloned)))
 
 ;; --- Chunked Upload: Create an upload session
 

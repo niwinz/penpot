@@ -2001,7 +2001,12 @@
       (t/is (= #{(ids :new) (ids :board)}
                (apply-and-get-candidates
                 data page-id
-                [(add-shape-change page-id [(ids :new) (ids :board) (ids :board) :rect])]))))))
+                [(add-shape-change page-id [(ids :new) (ids :board) (ids :board) :rect])]))))
+    (t/testing "Parent fallback happens before the new shape is inserted"
+      (t/is (= #{(ids :new) uuid/zero}
+               (apply-and-get-candidates
+                data page-id
+                [(add-shape-change page-id [(ids :new) (ids :new) uuid/zero :rect])]))))))
 
 (t/deftest candidate-ids-of-modified-shape
   (let [page-id (uuid/custom 40 100)

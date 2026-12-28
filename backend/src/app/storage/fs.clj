@@ -157,6 +157,7 @@
     (with-open [^InputStream input (io/input-stream (get-object-path backend id))]
       (io/read input))
     (catch NoSuchFileException cause
+      (check-root-access (fs/path (::directory backend)))
       (ex/raise :type :internal
                 :code ::impl/object-bytes-not-found
                 :hint "storage object bytes are missing"

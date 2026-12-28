@@ -138,7 +138,7 @@
                      :constraint (.getConstraint ^org.postgresql.util.ServerErrorMessage serr)
                      :table (.getTable ^org.postgresql.util.ServerErrorMessage serr)
                      :cause cause)
-              (l/err :hint "unexpected error on chunk deletion"
+              (l/err :hint "storage chunk deletion failed; the next run will retry"
                      :ids (map :id rows)
                      :cause cause))
             [rows {}])

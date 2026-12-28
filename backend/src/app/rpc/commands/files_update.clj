@@ -829,46 +829,18 @@
   same transaction); nothing is written to `file_data` here."
 
   [cfg {:keys [id] :as file} update-fn & args]
-  ;; 2.20 only: decode legacy pointers with their owning file id on saves.
   (let [file (fdata/decode-file-data cfg file)
         file (update file :data assoc :id id)
         libs (delay (bfc/get-resolved-file-libraries cfg file))
 
-        need-migration?
-        (fmg/need-migration? file)
-
-        take-snapshot?
-        (take-snapshot? file)
-
-        ;; Captured before anything mutates the data so pages that remain
-        ;; value-equal can keep their original fragment ids. Nothing is
-        ;; loaded here.
-        original
-        (fdata/original-pointers (:data file))
-
-        ;; Attach the snapshot before migrating: a migration can rebuild a
-        ;; page and give its PointerMap a new id with `modified?` set, and a
-        ;; snapshot taken after that would keep the very pointer the save
-        ;; then rewrites, ending up with post-save content.
-        file
-        (cond-> file
-          take-snapshot?
-          (->> (attach-snapshot)))
-
-        ;; A migration may create modified pointers that reattach-unchanged
-        ;; discards. Do not track those intermediate pointers; encode-file
-        ;; tracks the pointers that remain in the final data.
-        file
-        (if need-migration?
-          (fdata/with-untracked
-            (fmg/migrate-file file libs))
-          file)
-
-        file
-        (if need-migration?
-          (fdata/reattach-unchanged original file)
-          file)]
-
+        ;; Capture clean pointers and the snapshot before migrations can
+        ;; replace the contents of a page.
+        original (fdata/original-pointers (:data file))
+        file     (cond-> file (take-snapshot? file) attach-snapshot)
+        file     (if (fmg/need-migration? file)
+                   (->> (fdata/with-untracked (fmg/migrate-file file libs))
+                        (fdata/reattach-unchanged original))
+                   file)]
     (apply update-fn cfg file args)))
 
 (defn- get-schema-error-path
@@ -998,6 +970,11 @@
       "stack-overflow" (throw (StackOverflowError. message))
       (ex/raise :type :validation :code :unknown-debug-fault :hint fault))))
 
+(defn- apply-redo-data
+  [data changes]
+  (binding [cpc/*reject-invalid-moves* true]
+    (d/without-nils (cpc/process-changes data changes))))
+
 (defn- apply-redo-changes
   "Applies the edit. With the `debug-save-faults` flag, a debug marker
   in the changes makes this fail with the error it names."
@@ -1005,11 +982,7 @@
   (when (contains? cf/flags :debug-save-faults)
     (some-> (get-debug-fault changes) (raise-debug-fault)))
   (with-validation-timing cfg :process-changes-ms "process-changes"
-    (update file :data (fn [data]
-                         (binding [cpc/*reject-invalid-moves* true]
-                           (-> data
-                               (cpc/process-changes changes)
-                               (d/without-nils)))))))
+    (update file :data apply-redo-data changes)))
 
 (defn- apply-changes
   [cfg file libs changes skip-validate]
@@ -1187,9 +1160,7 @@
             ;; Collect media refs from the edit, not intermediate repair passes.
             (reset! cpc/*state* {})
             (let [file (with-validation-timing cfg :reprocess-changes-ms "reprocess-changes"
-                         (update (:file result) :data
-                                 #(binding [cpc/*reject-invalid-moves* true]
-                                    (d/without-nils (cpc/process-changes % changes)))))]
+                         (update (:file result) :data apply-redo-data changes))]
               (fdata/with-untracked
                 (val/validate-file-affected! file libs (into fixes changes))
                 (when (contains? cf/flags :file-schema-validation)

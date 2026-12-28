@@ -10,6 +10,7 @@
   (:require
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.exceptions :as ex]
    [app.common.logging :as l]
    [app.common.schema :as sm]
    [app.common.time :as ct]
@@ -149,12 +150,32 @@
                                hash bucket backend])))
 
 (defn- promote-object!
-  [pool id]
-  (-> (db/update! pool :storage-object
+  [conn id]
+  (-> (db/update! conn :storage-object
                   {:status "valid"}
                   {:id id :status "pending"}
                   {::db/return-keys false})
       (db/get-update-count)))
+
+(def ^:private sql:lock-pending-upload
+  "SELECT id FROM storage_object
+    WHERE id = ? AND status = 'pending'
+      FOR UPDATE")
+
+(defn- write-pending-upload
+  [{:keys [::db/conn]} backend {:keys [id] :as object} content]
+  (when (db/exec-one! conn [sql:lock-pending-upload id])
+    ;; Hold the row lock until the write and promotion commit. The pending
+    ;; row itself was committed before this transaction. Storage I/O can be
+    ;; active for longer than the database idle timeout.
+    (db/exec-one! conn ["SET LOCAL idle_in_transaction_session_timeout = 0"])
+    (impl/put-object backend object content)
+    (when (zero? (promote-object! conn id))
+      (ex/raise :type :internal
+                :code :pending-upload-unavailable
+                :hint "locked pending storage object could not be promoted"
+                :id id))
+    object))
 
 (defn row->storage-object [res]
   (let [mdata (or (some-> (:metadata res) (stsch/decode-metadata)) {})]
@@ -294,7 +315,8 @@
 
 (defn put-object!
   "Store content under a generated ID, or reuse or repair a deduplication hit.
-   The content must support reopening its stream if GC wins the promotion race."
+   If GC marks a fresh row before we lock it, generate a new ID without
+   writing the first blob."
   [{:keys [::backend ::db/pool] :as storage}
    {:keys [::content ::expired-at ::touched-at ::touch] :as params}]
   (assert (valid-storage? storage))
@@ -364,8 +386,8 @@
           (emit-dedup! storage :repair bucket)
           object))
 
-      ;; PHASE 3: no dedup hit: write a fresh pending object without holding
-      ;; a database connection across the blob write.
+      ;; PHASE 3: commit a fresh pending row, then write and promote under
+      ;; its row lock in an independent pool transaction.
       (let [metadata (stsch/encode-metadata mdata)]
         (loop []
           (let [id     (uuid/random)
@@ -378,15 +400,13 @@
                                     :touched-at touched-at
                                     :status "pending"})
                 object (row->storage-object row)]
-            (impl/put-object backend' object content)
-            ;; Only a confirmed zero means GC won; never replay an I/O or
-            ;; SQL failure, including a lost reply from promotion.
-            (if (zero? (promote-object! pool id))
-              (recur)
+            (if-let [object (db/tx-run! {::db/pool pool} write-pending-upload backend' object content)]
               (do
                 (emit-op! storage "put" bucket)
                 (emit-dedup! storage (if dedupable? :miss :skip) bucket)
-                object))))))))
+                object)
+              ;; Retry only when the pending row was unavailable before I/O.
+              (recur))))))))
 
 (defn touch-object!
   "Mark object as touched. Takes the object id (UUID). The metric labels
@@ -425,16 +445,16 @@
        result))))
 
 (defn get-object-bytes
-  "Returns a byte array of object content."
-  ([storage object]
-   (get-object-bytes storage object nil))
-  ([storage object options]
-   (assert (valid-storage? storage))
-   (when (readable? object options)
-     (let [result (-> (impl/resolve-backend storage (:backend object))
-                      (impl/get-object-bytes object))]
-       (emit-op! storage "get-bytes" (-> object meta :bucket) object)
-       result))))
+  "Return object bytes. `::normalize-missing` normalizes S3 missing keys."
+  [storage object & {:keys [::normalize-missing] :as options}]
+  (assert (valid-storage? storage))
+  (when (readable? object options)
+    (let [backend (impl/resolve-backend storage (:backend object))
+          result  (impl/get-object-bytes (cond-> backend
+                                           normalize-missing (assoc ::normalize-missing true))
+                                         object)]
+      (emit-op! storage "get-bytes" (-> object meta :bucket) object)
+      result)))
 
 (defn get-object-url
   ([storage object]

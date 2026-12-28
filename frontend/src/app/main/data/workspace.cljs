@@ -579,11 +579,12 @@
                      :same-version same-version})))
 
 (defn- restored-bundle-fetched
-  [restore-read {:keys [file file-id] :as bundle}]
+  [load-id restore-read {:keys [file file-id] :as bundle}]
   (let [install   (bundle-fetched bundle)
         outcome   (volatile! nil)
         plugin    (volatile! nil)
-        current?  #(restore-read-current? % restore-read)
+        current?  #(and (= load-id (::file-load-id %))
+                        (restore-read-current? % restore-read))
         covered?  #(get-covered-plugin-confirmation % restore-read)
         finish    (fn [state]
                     (cond-> (update state :workspace-versions dissoc :restore-read)
@@ -684,27 +685,41 @@
         (rx/of (dws/select-shapes frames-id)
                dwz/zoom-to-selected-shape)))))
 
-;; FIXME: rename to `fetch-file`
+(defn- file-load-result
+  [load-id restore-read result-s]
+  (ptk/reify ::file-load-result
+    ptk/WatchEvent
+    (watch [_ state _]
+      ;; A response can already be in the store input when a new load
+      ;; starts. Only publish a current bundle or report a current error.
+      (when (and (= load-id (::file-load-id state))
+                 (or restore-read
+                     (not (dch/restore-edit-blocked? state (:current-file-id state)))))
+        result-s))))
+
 (defn- fetch-bundle
   "Multi-stage file bundle fetch coordinator"
-  [file-id features restore-read]
+  [team-id file-id load-id restore-read]
   (ptk/reify ::fetch-bundle
     ptk/WatchEvent
     (watch [_ state stream]
-      (when (or (nil? restore-read) (restore-read-current? state restore-read))
+      (when (and (= load-id (::file-load-id state))
+                 (or (nil? restore-read) (restore-read-current? state restore-read)))
         (log/debug :hint "fetch bundle" :file-id (dm/str file-id))
 
-        (let [stopper-s (rx/filter #(or (ptk/type? ::finalize-workspace %)
-                                        (and restore-read (ptk/type? ::initialize-workspace %)))
-                                   stream)
+        (let [stopper-s    (rx/filter #(or (ptk/type? ::finalize-workspace %)
+                                           (ptk/type? ::initialize-file %)
+                                           (ptk/type? ::initialize-workspace %))
+                                      stream)
+              features     (features/get-enabled-features state team-id)
               restore-read (when restore-read
                              (assoc restore-read :covered-plugin
                                     (get-in state [:workspace-versions :plugin-restore :id])))
-              fresh-read (or restore-read (contains? cf/flags :file-catch-up))
-              params    (cond-> {:id file-id :features features}
-                          fresh-read (with-meta {::rp/cache "no-store"}))]
-          (->> (rx/zip (rp/cmd! :get-file params)
-                       (get-file-object-thumbnails file-id))
+              fresh-read   (or restore-read (contains? cf/flags :file-catch-up))
+              params       (cond-> {:id file-id :features features}
+                             fresh-read (with-meta {::rp/cache "no-store"}))]
+          (->> (rx/defer #(rx/zip (rp/cmd! :get-file params)
+                                  (get-file-object-thumbnails file-id)))
                (rx/take 1)
                (rx/mapcat
                 (fn [[file thumbnails]]
@@ -717,16 +732,20 @@
                                   :features features
                                   :thumbnails thumbnails})))))
                (rx/map #(if restore-read
-                          (restored-bundle-fetched restore-read %)
+                          (restored-bundle-fetched load-id restore-read %)
                           (bundle-fetched %)))
+               (rx/map #(file-load-result load-id restore-read (rx/of %)))
                (rx/catch (fn [cause]
-                           (if restore-read
-                             (rx/of (ptk/reify ::restore-read-failed
-                                      ptk/WatchEvent
-                                      (watch [_ state _]
-                                        (when (restore-read-current? state restore-read)
-                                          (report-restore-read-error state restore-read cause)))))
-                             (rx/throw cause))))
+                           (rx/of (file-load-result
+                                   load-id restore-read
+                                   (if restore-read
+                                     (rx/of (ptk/reify ::restore-read-failed
+                                              ptk/WatchEvent
+                                              (watch [_ state _]
+                                                (when (and (= load-id (::file-load-id state))
+                                                           (restore-read-current? state restore-read))
+                                                  (report-restore-read-error state restore-read cause)))))
+                                     (rx/throw cause))))))
                (rx/take-until stopper-s)))))))
 
 (defn initialize-file
@@ -735,20 +754,31 @@
    (assert (uuid? team-id) "expected valud uuid for `team-id`")
    (assert (uuid? file-id) "expected valud uuid for `file-id`")
 
-   (ptk/reify ::initialize-file
-     ptk/WatchEvent
-     (watch [_ state _]
-       (when (or (nil? restore-read) (restore-read-current? state restore-read))
-         (let [features (features/get-enabled-features state team-id)]
+   (let [load-id (uuid/next)
+         started (volatile! false)
+         read*   (volatile! nil)]
+     (ptk/reify ::initialize-file
+       ptk/UpdateEvent
+       (update [_ state]
+         (if (or (nil? restore-read) (restore-read-current? state restore-read))
+           (do (vreset! started true)
+               (vreset! read* (or restore-read
+                                  (when (= file-id (:current-file-id state))
+                                    (get-in state [:workspace-versions :restore-read]))))
+               (assoc state ::file-load-id load-id))
+           state))
+       ptk/WatchEvent
+       (watch [_ _ _]
+         (when @started
            (log/dbg :hint "initialize-file"
                     :team-id (dm/str team-id)
                     :file-id (dm/str file-id))
-           (rx/of (fetch-bundle file-id features restore-read)))))
+           (rx/of (fetch-bundle team-id file-id load-id @read*))))
 
-     ptk/EffectEvent
-     (effect [_ state _]
-       (when (and restore-read (restore-read-current? state restore-read))
-         (dwth/clear-queue!))))))
+       ptk/EffectEvent
+       (effect [_ state _]
+         (when (and @started @read* (restore-read-current? state @read*))
+           (dwth/clear-queue!)))))))
 
 (defn resume-plugin-restore
   "Load the confirmed plugin restore when no direct restore owns the gate."
@@ -884,11 +914,8 @@
                (dwu/watch-commits stream))
               (rx/take-until stopper-s)))))))
 
-(defn initialize-workspace
-  [team-id file-id]
-  (assert (uuid? team-id) "expected valud uuid for `team-id`")
-  (assert (uuid? file-id) "expected valud uuid for `file-id`")
-
+(defn- initialize-workspace*
+  [team-id file-id load-id]
   (ptk/reify ::initialize-workspace
     ptk/UpdateEvent
     (update [_ state]
@@ -904,7 +931,7 @@
             (assoc :recent-colors (:recent-colors storage/user))
             (assoc :recent-fonts (:recent-fonts storage/user))
             (assoc :current-file-id file-id)
-            (assoc :workspace-load-id (uuid/next))
+            (assoc :workspace-load-id load-id ::file-load-id load-id)
             (dissoc ::dwl/unlink-requests ::dwl/inventory-order
                     :workspace-library-link-confirmations :workspace-library-load-orders)
             (assoc :workspace-presence {})
@@ -954,10 +981,11 @@
 
                 ;; Once the essential data is fetched, lets proceed to
                 ;; fetch the file bundle
-                (rx/of (initialize-file team-id file-id)))
+                (rx/of (fetch-bundle team-id file-id load-id nil)))
 
                (->> stream
                     (rx/filter (ptk/type? ::bundle-fetched))
+                    (rx/filter #(= file-id (:file-id @%)))
                     (rx/take 1)
                     (rx/map deref)
                     (rx/mapcat
@@ -1025,6 +1053,12 @@
       (let [name (dm/str "workspace-" file-id)]
         (unchecked-set ug/global "name" name)))))
 
+(defn initialize-workspace
+  [team-id file-id]
+  (assert (uuid? team-id) "expected valud uuid for `team-id`")
+  (assert (uuid? file-id) "expected valud uuid for `file-id`")
+  (initialize-workspace* team-id file-id (uuid/next)))
+
 (defn finalize-workspace
   [_team-id file-id]
   (ptk/reify ::finalize-workspace
@@ -1033,6 +1067,7 @@
       (-> state
           ;; FIXME: revisit
           (dissoc
+           ::file-load-id
            :current-file-id
            :workspace-ready
            :workspace-editor-state

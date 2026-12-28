@@ -57,7 +57,7 @@
         thumb-id  (create-blob :file-media-object)
         expired   (create-media file-a media-id thumb-id (ct/in-past "1h"))
         retained  (create-media file-b media-id nil nil)]
-    (t/is (= {:processed 1} (th/run-task! :file-assets-gc)))
+    (t/is (= 1 (:processed (th/run-task! :purge-file-media-objects))))
     (t/is (nil? (get-row :file-media-object expired)))
     (t/is (= media-id (:media-id (get-row :file-media-object retained))))
     (t/is (some? (:touched-at (get-blob media-id))))
@@ -98,6 +98,41 @@
     (t/is (some? (get-row table same-frame)))
     (t/is (some? (:touched-at (get-blob blob-id))))))
 
+(t/deftest object-thumbnail-expiry-preserves-other-tags-and-their-storage
+  (let [file-id  (create-file (th/create-profile* 1) 1)
+        table    :file-tagged-object-thumbnail
+        released (create-blob :file-object-thumbnail)
+        retained (create-blob :file-object-thumbnail)
+        expired  (create-thumbnail table {:file-id file-id :object-id "same" :tag "frame"}
+                                   released (ct/in-past "1h"))
+        live     (create-thumbnail table {:file-id file-id :object-id "same" :tag "component"}
+                                   retained nil)
+        later    (create-thumbnail table {:file-id file-id :object-id "same" :tag "other"}
+                                   retained (ct/in-future "1h"))]
+    (t/is (= {:processed 1} (th/run-task! :file-assets-gc)))
+    (t/is (nil? (get-row table expired)))
+    (t/is (= retained (:media-id (get-row table live))))
+    (t/is (= retained (:media-id (get-row table later))))
+    (t/is (some? (:touched-at (get-blob released))))
+    (t/is (nil? (:touched-at (get-blob retained))))
+    (th/run-task! :storage-gc-touched {:skip-delay true})
+    (t/is (some? (sto/get-object (::sto/storage th/*system*) retained)))))
+
+(t/deftest object-thumbnail-expiry-keeps-shared-storage-in-use
+  (let [file-id (create-file (th/create-profile* 1) 1)
+        table   :file-tagged-object-thumbnail
+        blob-id (create-blob :file-object-thumbnail)
+        expired (create-thumbnail table {:file-id file-id :object-id "same" :tag "frame"}
+                                  blob-id (ct/in-past "1h"))
+        live    (create-thumbnail table {:file-id file-id :object-id "same" :tag "component"}
+                                  blob-id nil)]
+    (t/is (= {:processed 1} (th/run-task! :file-assets-gc {:chunk-size 1})))
+    (t/is (nil? (get-row table expired)))
+    (t/is (= blob-id (:media-id (get-row table live))))
+    (t/is (some? (:touched-at (get-blob blob-id))))
+    (th/run-task! :storage-gc-touched {:skip-delay true})
+    (t/is (some? (sto/get-object (::sto/storage th/*system*) blob-id)))))
+
 (t/deftest a-thumbnail-reactivated-after-discovery-is-kept
   (let [file-id (create-file (th/create-profile* 1) 1)
         blob-id (create-blob :file-thumbnail)
@@ -124,6 +159,7 @@
         object  (create-thumbnail :file-tagged-object-thumbnail {:file-id file-id :object-id "frame-1"} blob-id due)]
     (th/db-update! :file {:deleted-at (ct/in-future "1h")} {:id file-id})
     (t/is (= {:processed 0} (th/run-task! :file-assets-gc)))
+    (t/is (= 0 (:processed (th/run-task! :purge-file-media-objects))))
     (t/is (some? (get-row :file-media-object media)))
     (t/is (some? (get-row :file-thumbnail thumb)))
     (t/is (some? (get-row :file-tagged-object-thumbnail object)))
@@ -147,22 +183,25 @@
                                                  (touch cfg ids)
                                                  (when (some #{blocked} ids)
                                                    (throw (ex-info "asset touch failed" {}))))]
-      (t/is (= {:processed 3} (th/run-task! :file-assets-gc {:chunk-size 1}))))
+      (t/is (= 1 (:processed (th/run-task! :purge-file-media-objects {:chunk-size 1}))))
+      (t/is (= {:processed 2} (th/run-task! :file-assets-gc {:chunk-size 1}))))
     (t/is (every? #(apply get-row %) failed))
     (t/is (not-any? #(apply get-row %) later))
     (t/is (nil? (:touched-at (get-blob blocked))))
     (t/is (some? (:touched-at (get-blob free))))
-    (t/is (= {:processed 3} (th/run-task! :file-assets-gc {:chunk-size 1})))))
+    (t/is (= 1 (:processed (th/run-task! :purge-file-media-objects {:chunk-size 1}))))
+    (t/is (= {:processed 2} (th/run-task! :file-assets-gc {:chunk-size 1})))))
 
 (t/deftest revoked-asset-attempt-rolls-back-the-current-batch
   (let [file-id    (create-file (th/create-profile* 1) 1)
-        media-id   (create-blob :file-media-object)
-        thumb-id   (create-blob :file-media-object)
-        later-id   (create-blob :file-media-object)
-        first-row  (create-media file-id media-id thumb-id (ct/in-past "2h"))
-        second-row (create-media file-id later-id nil (ct/in-past "1h"))
+        thumb-id   (create-blob :file-thumbnail)
+        later-id   (create-blob :file-thumbnail)
+        first-row  (create-thumbnail :file-thumbnail {:file-id file-id :revn 1}
+                                     thumb-id (ct/in-past "2h"))
+        second-row (create-thumbnail :file-thumbnail {:file-id file-id :revn 2}
+                                     later-id (ct/in-past "1h"))
         old-touch  (ct/inst "2026-12-01T00:00:00Z")
-        _          (th/db-update! :storage-object {:touched-at old-touch} {:id media-id})
+        _          (th/db-update! :storage-object {:touched-at old-touch} {:id thumb-id})
         touch      purge-storage/touch-released
         batches    (atom [])
         job-id     (attempt/submit-and-claim :file-assets-gc :cron {:chunk-size 1})
@@ -173,25 +212,25 @@
                                     (fn [cfg ids]
                                       (touch cfg ids)
                                       (swap! batches conj ids)
-                                      (when (contains? ids media-id)
+                                      (when (contains? (set ids) thumb-id)
                                         (pause)))]
                         (th/run-claimed-handler th/*system* job-id {:chunk-size 1}))))]
     (t/is (= {:type :interrupt :code :job-interrupted}
              (select-keys (ex-data cause) [:type :code])))
-    (t/is (= [#{media-id thumb-id}] @batches))
-    (t/is (= media-id (:media-id (get-row :file-media-object first-row))))
-    (t/is (= thumb-id (:thumbnail-id (get-row :file-media-object first-row))))
-    (t/is (= old-touch (:touched-at (get-blob media-id))))
-    (t/is (nil? (:touched-at (get-blob thumb-id))))
-    (t/is (= later-id (:media-id (get-row :file-media-object second-row))))
+    (t/is (= [#{thumb-id}] @batches))
+    (t/is (= thumb-id (:media-id (get-row :file-thumbnail first-row))))
+    (t/is (= old-touch (:touched-at (get-blob thumb-id))))
+    (t/is (= later-id (:media-id (get-row :file-thumbnail second-row))))
     (t/is (nil? (:touched-at (get-blob later-id))))))
 
 (t/deftest interrupted-asset-batch-rolls-back-and-stops-the-scan
   (let [file-id    (create-file (th/create-profile* 1) 1)
-        first-id   (create-blob :file-media-object)
-        second-id  (create-blob :file-media-object)
-        first-row  (create-media file-id first-id nil (ct/in-past "2h"))
-        second-row (create-media file-id second-id nil (ct/in-past "1h"))
+        first-id   (create-blob :file-thumbnail)
+        second-id  (create-blob :file-thumbnail)
+        first-row  (create-thumbnail :file-thumbnail {:file-id file-id :revn 1}
+                                     first-id (ct/in-past "2h"))
+        second-row (create-thumbnail :file-thumbnail {:file-id file-id :revn 2}
+                                     second-id (ct/in-past "1h"))
         touch      purge-storage/touch-released]
     (with-redefs [purge-storage/touch-released
                   (fn [cfg ids]
@@ -199,7 +238,7 @@
                     (when (contains? ids first-id)
                       (throw (InterruptedException.))))]
       (t/is (thrown? InterruptedException (th/run-task! :file-assets-gc {:chunk-size 1}))))
-    (t/is (some? (get-row :file-media-object first-row)))
-    (t/is (some? (get-row :file-media-object second-row)))
+    (t/is (some? (get-row :file-thumbnail first-row)))
+    (t/is (some? (get-row :file-thumbnail second-row)))
     (t/is (nil? (:touched-at (get-blob first-id))))
     (t/is (nil? (:touched-at (get-blob second-id))))))

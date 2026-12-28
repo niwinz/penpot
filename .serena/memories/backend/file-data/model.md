@@ -51,7 +51,7 @@ Before adding the FK, `0160` rejects any existing payload whose `type` does not 
 
 The payload FK is `DEFERRABLE INITIALLY DEFERRED` so the target can write history first and its payload second in the same transaction. The 2.20 compatibility build pauses inserts into `file_change` during cutover; `file_change_cutover` holds v1 deltas, not paired v2 payloads. See `mem:backend/file-data/save` for the compatibility behavior.
 
-P7.1 alone pauses `objects-gc`; the combined P10 build retires it. `:file-history-gc` keeps snapshots referenced by a branch or base revision, even when those rows are marked for deletion. See `mem:backend/file-data/reads-and-versions`.
+The combined build retires `objects-gc`. `file-snapshots-gc` and `purge-file-snapshot` keep snapshots referenced by a branch or base revision, even when the referencing rows are marked for deletion. Whole-file purge deletes both sides in one transaction. See `mem:backend/file-data/reads-and-versions`.
 
 **Sources:** [`file_data` DDL](../../../../backend/src/app/migrations/sql/0141-add-file-data-table.sql), [partitioned `file_change`](../../../../backend/src/app/migrations/sql/0158-partition-file-change.sql), [`storage_object_id` FK](../../../../backend/src/app/migrations/sql/0159-add-file-data-storage-object-id.sql), and [`0160` branch and history DDL](../../../../backend/src/app/migrations/sql/0160-ensure-file-change-kind-and-revision-uniqueness.sql). For storage ownership and retention, see `mem:backend/file-data-storage` and `mem:backend/file-data/reads-and-versions`.
 

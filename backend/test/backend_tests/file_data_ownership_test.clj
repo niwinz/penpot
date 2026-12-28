@@ -16,7 +16,6 @@
    [app.features.file-changes :as fchanges]
    [app.features.file-snapshots :as fsnap]
    [app.rpc :as-alias rpc]
-   [app.tasks.file-history-gc :as history-gc]
    [backend-tests.helpers :as th]
    [clojure.test :as t]))
 
@@ -139,7 +138,7 @@
       (t/is (= (:data before) (:data after))))
     (t/is (= ids-before (get-history-and-payload-ids file-id)))))
 
-(t/deftest history-gc-preserves-readable-fragments-with-expired-deadlines
+(t/deftest snapshot-purge-preserves-readable-fragments-with-expired-deadlines
   (let [[_ file]       (create-file)
         file-id        (:id file)
         current        (bfc/get-file th/*system* file-id)
@@ -155,8 +154,10 @@
     (th/insert-history {:file-id file-id :id expired-id :revn 1
                         :kind fchanges/snapshot-kind :label "Expired"
                         :deleted-at expired-at})
-    (t/is (= {:processed 1} (history-gc/execute-file-history-gc th/*system* {})))
+    (th/run-task! :purge-file-snapshot {:file-id file-id :snapshot-id expired-id})
     (t/is (nil? (th/db-get :file-change {:file-id file-id :id expired-id}
+                           {::db/remove-deleted false})))
+    (t/is (nil? (th/db-get :file-data {:file-id file-id :id expired-id}
                            {::db/remove-deleted false})))
     (doseq [id fragment-ids]
       (t/is (= expired-at (:deleted-at (th/db-get :file-data {:file-id file-id :id id}

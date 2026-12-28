@@ -78,6 +78,7 @@
                   (into #{}))]
     (t/is (= #{:app.loggers.audit.consumers.nexus/consumer
                :app.loggers.audit.consumers.admin-console/consumer
+               :app.loggers.audit.consumers.file-change/consumer
                :app.loggers.audit.consumers.telemetry/consumer}
              keys)
           (str "update this set and helpers/init-system's dissoc: " keys))))
@@ -92,13 +93,35 @@
                        (main/worker-cron-entries)))))))
 
 (t/deftest cron-skips-paused-collectors-and-keeps-storage-gc
-  (doseq [flags [#{:file-gc-scheduler} #{}]]
+  (let [jobs (binding [cf/flags (conj cf/flags :file-gc-scheduler)]
+               (into #{} (map :job) (main/worker-cron-entries)))]
+    (t/is (contains? jobs :file-gc-scheduler))
+    (t/is (contains? jobs :file-snapshots-gc))
+    (t/is (not (contains? jobs :file-history-gc)))
+    (t/is (not (contains? jobs :file-gc)))
+    (t/is (not (contains? jobs :objects-gc)))
+    (t/is (contains? jobs :storage-gc-touched))
+    (t/is (contains? jobs :storage-gc-deleted))))
+
+(t/deftest file-gc-scheduler-can-be-disabled
+  (binding [cf/flags (disj cf/flags :file-gc-scheduler)]
+    (t/is (not-any? #(= :file-gc-scheduler (:job %)) (main/worker-cron-entries)))))
+
+(t/deftest pending-storage-gc-uses-the-current-name-and-registers-the-legacy-alias
+  (let [names #{:storage-gc-pending :storage-pending-gc}
+        jobs  (::jobs/defs main/system-config)]
+    (t/is (= [:storage-gc-pending]
+             (into [] (comp (map :job) (filter names)) (main/worker-cron-entries))))
+    (t/is (= names (into #{} (filter names) (keys jobs))))))
+
+(t/deftest fragment-purge-scheduling-requires-pointer-maps
+  (let [job   :file-fragment-purge-scheduler
+        flags (disj cf/flags :feature-fdata-pointer-map)]
+    (t/is (contains? (::jobs/defs main/system-config) job))
     (binding [cf/flags flags]
-      (let [jobs (into #{} (map :job) (main/worker-cron-entries))]
-        (t/is (not (contains? jobs :file-gc-scheduler)))
-        (t/is (not (contains? jobs :objects-gc)))
-        (t/is (contains? jobs :storage-gc-touched))
-        (t/is (contains? jobs :storage-gc-deleted))))))
+      (t/is (not-any? #(= job (:job %)) (main/worker-cron-entries))))
+    (binding [cf/flags (conj flags :feature-fdata-pointer-map)]
+      (t/is (= 1 (count (filter #(= job (:job %)) (main/worker-cron-entries))))))))
 
 (t/deftest the-internal-runners-have-their-dependencies
   (let [cfg (::wrk/runners main/worker-config)]

@@ -46,6 +46,8 @@
   (let [get-ids     (fn [table]
                       (into #{} (map :id)
                             (th/db-query table {:file-id file-id} {::db/remove-deleted false})))
+        expired     (th/insert-history {:file-id file-id :kind 1 :revn 42
+                                        :deleted-at (ct/in-past "1h")})
         history-ids (get-ids :file-change)
         payload-ids (get-ids :file-data)]
     (t/is (seq history-ids))
@@ -55,7 +57,9 @@
     (t/is (= {:deleted false} (th/run-legacy-purge :team default-team-id)))
     (t/is (= {:deleted false} (th/run-legacy-purge :project default-project-id)))
     (t/is (= {:deleted false} (th/run-legacy-purge :file file-id)))
-    (t/is (= {:processed 0} (th/run-task! :file-history-gc)))
+    (t/is (= {:scheduled 1} (th/run-task! :file-snapshots-gc)))
+    (let [job (th/db-get :job {:name "purge-file-snapshot" :label (str file-id "/" (:id expired))})]
+      (t/is (= "completed" (:status (th/execute-job th/*system* job)))))
     (t/is (= history-ids (get-ids :file-change)))
     (t/is (= payload-ids (get-ids :file-data)))))
 

@@ -17,6 +17,8 @@ Migration 0176 removes `object_deletion_order` and `root_only_deletion_marker`, 
 
 Review migrations and historical link cleanup for the live database separately. If ordinary DDL or cleanup locks would block writes for too long, document the online procedure in operations and verify it on representative data. The script below deliberately takes write-excluding table locks rather than the application's per-team graph locks.
 
+For the combined history and file data rollout, follow the [2.21.0 upgrade runbook](https://github.com/penpot/penpot/blob/develop/operations/2.21.0-unified.md). The library link cleanup below does not validate that rollout or its rollback.
+
 Before the 2.21.0 SaaS deployment, deploy the separate temporary 2.20.0 change that disables the queued `:delete-object` handler and both scheduling and execution of `:objects-gc`. Verify that all relevant old processes have stopped executing their previous handlers. Disabling a cron entry does not stop a job already running. Physical deletion and some library operations can be delayed during this window; validate their effects against the deployed build. Old browser tabs can omit marked libraries or show the previous unpublish warning until reloaded.
 
 Restore clears descendant deletion dates that match the restored object's deadline, including dates left by older cascades. This is a compatibility heuristic: an independently deleted descendant with the same deadline can also be restored. A descendant with a different deadline keeps its mark, and restore does not traverse its branch.
@@ -25,7 +27,7 @@ Before enabling the new worker configuration, verify in non-production that the 
 
 ## Self-hosted rollout
 
-Stop Penpot and any other writers affected by the offline cleanup. Update the installation and apply the migrations before starting application instances or workers. The new version does not register `:delete-object` or `:file-data-gc`, and new workers do not claim pending Valkey jobs. Purge schedulers discover eligible roots from their current state. For a combined P7 upgrade, check the separate migration and deletion-work precautions in `operations/2.21.0-unified.md`. Run the cleanup below against the installation database before restarting. Do not run an old version again after the new version has started processing deletes.
+Stop Penpot and any other writers affected by the offline cleanup. Update the installation and apply the migrations before starting application instances or workers. The new version does not register `:delete-object` or `:file-data-gc`, and new workers do not claim pending Valkey jobs. Purge schedulers discover eligible roots from their current state. For a combined upgrade, check the separate requirements linked above before starting. Run the cleanup below against the installation database before restarting. Do not run an old version again after the new version has started processing deletes.
 
 ## Retired `objects-gc` jobs
 
@@ -43,9 +45,9 @@ The cancelled scans carried no object IDs. Their successors find remaining eligi
 | `delete-projects` | `purge-project-scheduler` → `purge-project` | `legacy-hierarchy-purge-test`, `project-purge-test` |
 | `delete-teams` | `purge-team-scheduler` → `purge-team` | `legacy-hierarchy-purge-test`, `team-purge-test`, `purge-font-reason-test` |
 | `delete-profiles` | `purge-profile-scheduler` → `purge-profile` | `profile-legacy-no-order-test`, `profile-purge-scheduler-reason-test`, `legacy-purge-test` |
-| `delete-file-changes` | `file-history-gc` | `file-history-gc-test`, `file-change-retention-test` |
-| `delete-file-data` | `purge-file` for file-owned rows, including revision payloads; `file-history-gc` for expired snapshots not referenced by a branch or base revision and their payloads; existing fragments are preserved pending P6 | `purge-file-reason-test`, `file-history-gc-test`, `file-data-ownership-test` |
-| `delete-file-media-objects` | `file-assets-gc` | `file-assets-gc-test`, `rpc-file-test` |
+| `delete-file-changes` | `file-snapshots-gc` → `purge-file-snapshot` for expired snapshots that no branch or base revision references; `0160` retires unpaired legacy revisions | `file-snapshots-gc-test`, `purge-file-snapshot-test`, `file-change-retention-test` |
+| `delete-file-data` | `purge-file` for all file-owned rows, including revision payloads; `purge-file-snapshot` for matching snapshot payloads; `file-fragment-purge-scheduler` → `purge-fragment` for marked fragments when pointer maps are enabled | `purge-file-reason-test`, `purge-file-snapshot-test`, `file-data-ownership-test`, `purge-fragment-test` |
+| `delete-file-media-objects` | `purge-file-media-objects` | `purge-file-media-objects-test`, `rpc-file-test` |
 | `delete-file-thumbnails` | `file-assets-gc` | `file-assets-gc-test`, `rpc-file-thumbnails-test` |
 | `delete-file-object-thumbnails` | `file-assets-gc` | `file-assets-gc-test`, `rpc-file-thumbnails-test` |
 | `delete-upload-sessions` | `upload-sessions-gc` | `upload-sessions-gc-test`, `storage-test` |

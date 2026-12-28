@@ -599,7 +599,22 @@
    {:name "0179-add-storage-object-deleting-status"
     :fn (mg/resource "app/migrations/sql/0179-add-storage-object-deleting-status.sql")}
    {:name "0180-rename-postgres-job-queues"
-    :fn (mg/resource "app/migrations/sql/0180-rename-postgres-job-queues.sql")}])
+    :fn (mg/resource "app/migrations/sql/0180-rename-postgres-job-queues.sql")}
+
+   {:name "0181-add-file-data-refs"
+    :fn (mg/resource "app/migrations/sql/0181-add-file-data-refs.sql")}
+
+   {:name "0182-add-file-gc-pending"
+    :fn (mg/resource "app/migrations/sql/0182-add-file-gc-pending.sql")}
+
+   {:name "0183-reset-legacy-file-data-deletion-marks"
+    :fn (mg/resource "app/migrations/sql/0183-reset-legacy-file-data-deletion-marks.sql")}
+
+   {:name "0184-add-file-data-media-coverage"
+    :fn (mg/resource "app/migrations/sql/0184-add-file-data-media-coverage.sql")}
+
+   {:name "0185-add-file-data-component-usage"
+    :fn (mg/resource "app/migrations/sql/0185-add-file-data-component-usage.sql")}])
 
 (defn apply-migrations!
   [pool name migrations]

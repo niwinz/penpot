@@ -639,7 +639,10 @@
     :add-obj
     (let [parent-id (or (:parent-id change) (:frame-id change))]
       [(:id change)
-       (if (contains? new-objects parent-id) parent-id uuid/zero)])
+       (if (contains? new-objects parent-id) parent-id uuid/zero)
+       ;; add-shape resolves its parent before inserting the object. The
+       ;; requested parent can exist afterward only because it was added.
+       (when-not (contains? old-objects parent-id) uuid/zero)])
 
     (:mod-obj :fix-obj)
     [(:id change)]
@@ -793,12 +796,12 @@
         operations (cond->> operations
                      (not (untouching-sets? operations))
                      (ctn/flip-only-operations shape))
-        shape    (cttv/update-after-operations shape
-                                               (if (untouching-sets? operations)
-                                                 (ctn/set-shape-attrs-ignoring-touched shape operations)
-                                                 (reduce process-operation shape operations))
-                                               operations)
-        touched? (-> shape meta ::ctn/touched)]
+        shape      (cttv/update-after-operations shape
+                                                 (if (untouching-sets? operations)
+                                                   (ctn/set-shape-attrs-ignoring-touched shape operations)
+                                                   (reduce process-operation shape operations))
+                                                 operations)
+        touched?   (-> shape meta ::ctn/touched)]
     ;; NOTE: processing operation functions can assign
     ;; the ::ctn/touched metadata on shapes, in this case we
     ;; need to report them for to be used in the second

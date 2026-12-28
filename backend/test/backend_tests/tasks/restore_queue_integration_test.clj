@@ -25,7 +25,7 @@
   [queue defs]
   (let [cfg (assoc th/*system* ::jobs/defs defs)]
     (when-let [job (jobs/claim cfg {:tenant (cf/get :tenant) :queue queue})]
-      (#'wrkr/run-job cfg job))))
+      (#'wrkr/run-job cfg job {:heartbeat-sink (constantly true)}))))
 
 (t/deftest restore-runner-is-wired-to-a-dedicated-queue
   (let [{:keys [restore cron]} (get-in main/worker-config [::wrk/runners ::wrk/queues])]

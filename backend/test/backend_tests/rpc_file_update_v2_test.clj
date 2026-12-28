@@ -13,7 +13,15 @@
    [app.common.features :as cfeat]
    [app.common.files.migrations :as fmg]
    [app.common.files.revision-commits :as rc]
+   [app.common.flags :as cflags]
+   [app.common.test-helpers.components :as thc]
+   [app.common.test-helpers.compositions :as tho]
+   [app.common.test-helpers.ids-map :as thi]
+   [app.common.test-helpers.shapes :as ths]
    [app.common.time :as ct]
+   [app.common.types.component :as ctk]
+   [app.common.types.container :as ctn]
+   [app.common.types.file :as ctf]
    [app.common.types.shape :as cts]
    [app.common.uuid :as uuid]
    [app.config :as cf]
@@ -141,6 +149,29 @@
     (t/is (nil? (get-in out [:result :rejected])))
     (assert-saved-flow-commits ctx (:result out) commits)))
 
+(t/deftest save-publishes-main-fragments-and-leaves-revision-coverage-to-the-indexer
+  (binding [cf/flags (conj cf/flags :feature-fdata-pointer-map)]
+    (let [{:keys [file-id page-id] :as ctx} (create-file)
+          get-fragments #(-> (bfc/get-file th/*system* file-id :migrate? false)
+                             :data fdata/get-used-pointer-ids)
+          before        (get-fragments)
+          change        {:type :mod-page :id page-id :name "Renamed page"}
+          out           (save ctx {:commits [(th/editor-commit [change])]})
+          revision-id   (-> out :result :written peek :id)
+          revision-key  {:file-id file-id :file-data-id revision-id}
+          main          (th/db-get :file-data-refs {:file-id file-id :file-data-id file-id})
+          after         (get-fragments)]
+      (t/is (th/success? out))
+      (t/is (uuid? revision-id))
+      (t/is (seq after))
+      (t/is (not= before after))
+      (t/is (= after (set (db/pgarray->vector (:fragment-ids main)))))
+      (t/is (nil? (th/db-get :file-data-refs revision-key)))
+      (t/is (:indexed (th/run-task! :index-file-data-refs revision-key)))
+      (let [coverage (th/db-get :file-data-refs revision-key)]
+        (t/is (= [] (db/pgarray->vector (:fragment-ids coverage))))
+        (t/is (true? (:media-complete coverage)))))))
+
 (t/deftest partial-save-can-miss-a-longer-valid-prefix
   (let [{:keys [page-id] :as ctx} (create-file)
         commits (flow-commits page-id)
@@ -216,6 +247,73 @@
       (t/is (= 2 (-> out :result :written peek :revn)))
       (t/is (true? (:blocked shape)))
       (t/is (= link (select-keys shape [:component-id :component-file]))))))
+
+(defn- create-file-with-copy
+  [missing-library-id?]
+  (thi/reset-idmap!)
+  (let [{:keys [file-id page-id] :as ctx} (create-file)
+        file (-> (bfc/get-file th/*system* file-id :realize? true)
+                 (with-meta {:current-page-id page-id})
+                 (tho/add-simple-component :icon :icon-main :icon-leaf)
+                 (thc/instantiate-component :icon :icon-copy :children-labels [:copy-leaf])
+                 ;; Seed legacy damage without using the RPC to admit it.
+                 (cond-> missing-library-id? (ths/update-shape :icon-copy :component-file nil)))]
+    (db/tx-run! th/*system*
+                (fn [cfg]
+                  (fdata/with-tracked-pointers cfg
+                    (bfc/update-file! cfg file))))
+    ctx))
+
+(defn- block-shape
+  [page-id label]
+  {:type :mod-obj
+   :page-id page-id
+   :id (thi/id label)
+   :operations [{:type :set :attr :blocked :val true}]})
+
+(t/deftest saves-edits-to-a-copy-head-and-its-descendant-with-a-proven-identity
+  (let [{:keys [file-id page-id] :as ctx} (create-file-with-copy false)
+        out     (save ctx {:commits [(th/editor-commit [(block-shape page-id :icon-copy)
+                                                        (block-shape page-id :copy-leaf)])]})
+        file    (bfc/get-file th/*system* file-id :realize? true)
+        page    (get-in file [:data :pages-index page-id])
+        objects (:objects page)
+        head    (get objects (thi/id :icon-copy))
+        leaf    (get objects (thi/id :copy-leaf))]
+    (t/is (th/success? out))
+    (t/is (= 1 (-> out :result :written peek :revn)))
+    (t/is (true? (:blocked head)))
+    (t/is (true? (:blocked leaf)))
+    (t/is (ctk/instance-of? head file-id (thi/id :icon)))
+    (t/is (not-any? #(contains? leaf %) [:component-id :component-file]))
+    (t/is (= [head] (vec (ctn/get-parent-copy-heads objects leaf))))
+    (t/is (= (thi/id :icon-leaf) (:id (ctf/find-content-ref-shape file page {} leaf))))))
+
+(t/deftest default-flags-save-an-edit-to-a-legacy-copy-without-a-provable-library-id
+  (let [{:keys [file-id page-id] :as ctx} (create-file-with-copy true)
+        commits [(th/editor-commit [(block-shape page-id :copy-leaf)])]]
+    (t/testing "enforced shape validation rejects the incomplete component identity"
+      (with-redefs [cf/flags (conj (cflags/parse cflags/default) :file-schema-validation)]
+        (let [out (save ctx {:commits commits})]
+          (t/is (= :data-validation (get-in out [:result :rejected :error :code])))
+          (assert-no-save ctx))))
+    (t/testing "default flags accept an actual edit while preserving the incomplete link"
+      (with-redefs [cf/flags (cflags/parse cflags/default)]
+        (let [out     (save ctx {:commits commits})
+              file    (bfc/get-file th/*system* file-id :realize? true)
+              page    (get-in file [:data :pages-index page-id])
+              objects (:objects page)
+              head    (get objects (thi/id :icon-copy))
+              leaf    (get objects (thi/id :copy-leaf))]
+          (t/is (th/success? out))
+          (t/is (nil? (get-in out [:result :rejected])))
+          (t/is (= 1 (-> out :result :written peek :revn)))
+          (t/is (true? (:blocked leaf)))
+          (t/is (= (thi/id :icon-leaf) (:shape-ref leaf)))
+          (t/is (= [head] (vec (ctn/get-parent-copy-heads objects leaf))))
+          (t/is (= (thi/id :icon) (:component-id head)))
+          (t/is (not (contains? head :component-file)))
+          (t/is (nil? (ctf/find-content-ref-shape file page {} leaf))))))))
 
 (t/deftest requires-base-revn
   (request-with-invalid-commit #(dissoc % :base-revn)))

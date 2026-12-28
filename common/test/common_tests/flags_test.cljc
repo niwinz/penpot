@@ -51,3 +51,16 @@
   (t/is (not (contains? (flags/parse flags/default
                                      [:disable-export-file-v3])
                         :export-file-v3))))
+
+(t/deftest file-media-gc-checks-and-marking-default-to-enabled
+  (let [enabled (flags/parse flags/default)]
+    (t/is (contains? enabled :file-media-gc))
+    (t/is (contains? enabled :file-media-gc-mark))))
+
+(t/deftest file-media-gc-checks-and-marking-can-be-disabled
+  (let [diagnostic (flags/parse flags/default [:disable-file-media-gc-mark])
+        disabled   (flags/parse flags/default [:disable-file-media-gc :disable-file-media-gc-mark])]
+    (t/is (contains? diagnostic :file-media-gc))
+    (t/is (not (contains? diagnostic :file-media-gc-mark)))
+    (t/is (not (contains? disabled :file-media-gc)))
+    (t/is (not (contains? disabled :file-media-gc-mark)))))

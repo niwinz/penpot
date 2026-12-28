@@ -192,9 +192,10 @@
     (t/is (= (inc before) (get-deleted-object-count)))
     (t/is (= "deleting" (:status (find-object (:id failed)))))
     (t/is (sto/readable-object? storage failed))
-    (t/is (every? #(find-object (:id %)) removed))
+    (t/is (every? (comp :deleted-at find-object :id) removed))
     (t/is (not-any? #(sto/readable-object? storage %) removed))
     (t/is (nil? (find-object (:id later))))
+    (t/is (not (sto/readable-object? storage later)))
     (t/is (= {:deleted chunk-size} (th/run-task! :storage-gc-deleted)))
     (t/is (= (+ before 1 chunk-size) (get-deleted-object-count)))
     (t/is (not-any? #(find-object (:id %)) first))
@@ -235,6 +236,21 @@
     (t/is (= {:deleted 1} (th/run-task! :storage-gc-deleted)))
     (t/is (nil? (find-object (:id object))))
     (t/is (not (sto/readable-object? storage object)))))
+
+(t/deftest deleted-gc-skips-an-object-locked-by-another-transaction
+  (let [storage (::sto/storage th/*system*)
+        locked  (put-object! (ct/in-past "30m"))
+        free    (put-object! (ct/in-past "5m"))]
+    (db/tx-run! th/*system*
+                (fn [{:keys [::db/conn]}]
+                  (db/exec-one! conn ["SELECT id FROM storage_object WHERE id = ? FOR UPDATE" (:id locked)])
+                  (t/is (= {:deleted 1} (th/run-task! :storage-gc-deleted {})))
+                  (t/is (some? (find-object (:id locked))))
+                  (t/is (sto/readable-object? storage locked))
+                  (t/is (nil? (find-object (:id free))))))
+    (t/is (= {:deleted 1} (th/run-task! :storage-gc-deleted {})))
+    (t/is (nil? (find-object (:id locked))))
+    (t/is (not (sto/readable-object? storage locked)))))
 
 (defn- blocked-by-file-data!
   "Puts an object referenced by a `file_data` row, so the `NO ACTION`

@@ -40,6 +40,14 @@
 
 (def ^:private clear-thumbnail dwth/clear-thumbnail)
 
+(def ^:private stores (atom []))
+
+(defn- setup-store
+  [file]
+  (let [store (ths/setup-store file)]
+    (swap! stores conj store)
+    store))
+
 (t/use-fixtures :each
   {:before (fn []
              (thp/reset-idmap!)
@@ -48,6 +56,7 @@
                    (mock/stub (fn [& _] (ptk/data-event ::thumbnail-invalidated nil))))
              (thw/setup-wasm-mocks!))
    :after  (fn []
+             (run! rx/dispose! (first (reset-vals! stores [])))
              (set! dwth/clear-thumbnail clear-thumbnail)
              (thw/teardown-wasm-mocks!))})
 
@@ -97,7 +106,7 @@
     done
     (let [;; ==== Setup
           file     (setup-base-file)
-          store    (ths/setup-store file)
+          store    (setup-store file)
 
           ;; ==== Action
           events
@@ -128,7 +137,7 @@
     done
     (let [;; ==== Setup
           file     (setup-file-with-main)
-          store    (ths/setup-store file)
+          store    (setup-store file)
 
           ;; ==== Action
           events
@@ -160,7 +169,7 @@
     done
     (let [;; ==== Setup
           file     (setup-file-with-copy)
-          store    (ths/setup-store file)
+          store    (setup-store file)
 
           ;; ==== Action
           events [(dwta/apply-token {:shape-ids [(cthi/id :frame1)]
@@ -196,7 +205,7 @@
     done
     (let [;; ==== Setup
           file     (setup-file-with-copy)
-          store    (ths/setup-store file)
+          store    (setup-store file)
 
           ;; ==== Action
           events [(dwta/unapply-token {:shape-ids [(cthi/id :frame1)]
@@ -228,7 +237,7 @@
     done
     (let [;; ==== Setup
           file     (setup-file-with-copy)
-          store    (ths/setup-store file)
+          store    (setup-store file)
 
           ;; ==== Action
           events [(dwtl/set-selected-token-set-id (cthi/id :test-token-set))
@@ -268,7 +277,7 @@
     done
     (let [;; ==== Setup
           file     (setup-file-with-copy)
-          store    (ths/setup-store file)
+          store    (setup-store file)
 
           ;; ==== Action
           events [(dwta/apply-token {:shape-ids [(cthi/id :c-frame1)]
@@ -307,7 +316,7 @@
     done
     (let [;; ==== Setup
           file     (setup-file-with-copy)
-          store    (ths/setup-store file)
+          store    (setup-store file)
 
           ;; ==== Action
           events [(dwta/unapply-token {:shape-ids [(cthi/id :c-frame1)]
@@ -389,7 +398,7 @@
                     (ctht/apply-token-to-shape :frame1 "token-dimensions" [:width :height] [:width :height] 100)
                     (cthc/make-component :component1 :frame1)
                     (cthc/instantiate-component :component1 :c-frame1))
-          store (ths/setup-store file)
+          store (setup-store file)
 
           ;; ==== Action
           events [(dwtl/set-selected-token-set-id (cthi/id :test-token-set))
@@ -473,7 +482,7 @@
     done
     (let [;; ==== Setup
           file  (setup-file-with-stale-values)
-          store (ths/setup-store file)
+          store (setup-store file)
 
           ;; ==== Action
           events [(dwtp/propagate-workspace-tokens
@@ -499,7 +508,7 @@
     done
     (let [;; ==== Setup
           file  (setup-file-with-stale-values)
-          store (ths/setup-store file)
+          store (setup-store file)
 
           ;; ==== Action
           events [(dwtp/propagate-workspace-tokens)]]
@@ -523,7 +532,7 @@
     done
     (let [;; ==== Setup
           file     (setup-file-with-stale-values)
-          store    (ths/setup-store file)
+          store    (setup-store file)
           previous (-> (cfo/get-tokens-in-active-sets (ctht/get-tokens-status file)
                                                       (ctht/get-tokens-lib file))
                        (assoc-in ["test-token-2" :value] 10))
@@ -552,7 +561,7 @@
     done
     (let [;; ==== Setup
           file     (setup-file-with-stale-values)
-          store    (ths/setup-store file)
+          store    (setup-store file)
           previous (cfo/get-tokens-in-active-sets (ctht/get-tokens-status file)
                                                   (ctht/get-tokens-lib file))
           emitted  (atom [])
@@ -603,7 +612,7 @@
                     (ctho/add-frame :frame-sequential :width 100 :height 50)
                     (cths/update-shape :frame-sequential :proportion 2)
                     (cths/update-shape :frame-sequential :proportion-lock true))
-          store (ths/setup-store file)
+          store (setup-store file)
 
           ;; ==== Action
           events [(dwtr/update-dimensions [(cthi/id :frame-sequential)] :width 200 {:no-wasm? true})
@@ -657,7 +666,7 @@
                     (ctht/apply-token-to-shape :frame-b "token-size" [:width :height] [] nil)
                     (ctho/add-frame :frame-c :width 100 :height 50)
                     (ctht/apply-token-to-shape :frame-c "token-height" [:height] [] nil))
-          store   (ths/setup-store file)
+          store   (setup-store file)
           commits (atom 0)
 
           ;; ==== Action
@@ -723,7 +732,7 @@
                             (ctht/apply-token-to-shape :padded "token-padding" [:p1 :p2 :p3 :p4] [] nil)
                             (ctht/apply-token-to-shape :grown "token-width" [:width] [] nil)
                             (vary-meta assoc :current-page-id first-page-id))
-          store         (ths/setup-store file)
+          store         (setup-store file)
 
           ;; ==== Action
           events        [(dwtp/propagate-workspace-tokens)]]
@@ -761,7 +770,7 @@
     done
     (let [;; ==== Setup
           file    (setup-file-with-stale-values)
-          store   (ths/setup-store file)
+          store   (setup-store file)
           updated (watch-updated-ids store)
 
           ;; ==== Action
@@ -797,7 +806,7 @@
           file     (-> (setup-file-with-stale-values)
                        (ctho/add-frame :frame4)
                        (encode-page-objects))
-          store    (ths/setup-store file)
+          store    (setup-store file)
           previous (-> (cfo/get-tokens-in-active-sets (ctht/get-tokens-status file)
                                                       (ctht/get-tokens-lib file))
                        (assoc-in ["test-token-2" :value] 10))
@@ -886,7 +895,7 @@
     done
     (let [;; ==== Setup
           file  (setup-file-with-texts-on-other-page)
-          store (ths/setup-store file)
+          store (setup-store file)
 
           ;; ==== Action
           events [(dwtp/propagate-workspace-tokens)]]
@@ -918,7 +927,7 @@
     done
     (let [;; ==== Setup
           file  (setup-file-with-stale-values)
-          store (ths/setup-store file)
+          store (setup-store file)
 
           ;; ==== Action
           events [(dwtl/set-selected-token-set-id (cthi/id :test-token-set))
@@ -947,7 +956,7 @@
     done
     (let [;; ==== Setup
           file    (setup-file-with-stale-values)
-          store   (ths/setup-store file)
+          store   (setup-store file)
           emitted (atom [])
           _       (rx/subs! #(swap! emitted conj (ptk/type %))
                             (ptk/input-stream store))
@@ -977,7 +986,7 @@
     done
     (let [;; ==== Setup
           file    (setup-file-with-stale-values)
-          store   (ths/setup-store file)
+          store   (setup-store file)
           commits (tohs/watch-commits store)
           token   #(ctob/get-token (ctht/get-tokens-lib (ths/get-file-from-state %))
                                    (cthi/id :test-token-set) (cthi/id :test-token-2))
@@ -1027,7 +1036,7 @@
                       (cths/update-shape :frame3 :r3 66)
                       (cths/update-shape :frame3 :r4 66)
                       (cths/update-shape :frame3 :token-values {:r1 66 :r2 66 :r3 66 :r4 66}))
-          store   (ths/setup-store file)
+          store   (setup-store file)
           updated (atom #{})
 
           ;; ==== Action
@@ -1060,7 +1069,7 @@
     done
     (let [;; ==== Setup
           file    (setup-file-with-stale-values)
-          store   (ths/setup-store file)
+          store   (setup-store file)
           commits (tohs/watch-commits store)
 
           ;; ==== Action
@@ -1091,7 +1100,7 @@
     (let [;; ==== Setup
           file   (-> (setup-file-with-stale-values)
                      (cths/update-shape :frame2 :token-values {:r1 10 :r2 10 :r3 10 :r4 10}))
-          store  (ths/setup-store file)
+          store  (setup-store file)
 
           ;; ==== Action
           events [(remap/remap-tokens "test-token-2" "test-token-renamed")]]
@@ -1138,7 +1147,7 @@
     done
     (let [;; ==== Setup
           file  (setup-file-with-stale-components)
-          store (ths/setup-store file)
+          store (setup-store file)
 
           ;; ==== Action
           events [(dwl/instantiate-component (:id file)
@@ -1165,7 +1174,7 @@
     (let [;; ==== Setup
           file  (-> (setup-file-with-stale-components)
                     (cthc/instantiate-component :component1 :c-frame1))
-          store (ths/setup-store file)
+          store (setup-store file)
 
           ;; ==== Action
           events [(dwl/component-swap (cths/get-shape file :c-frame1)

@@ -423,7 +423,8 @@
   (sm/lazy-validator schema:snapshots-per-file))
 
 (def ^:private sql:get-snapshots-per-file
-  ;; Keep the kind, creator and deletion predicates aligned with the partial index.
+  ;; Keep the snapshot kind literal so the predicate matches the partial
+  ;; index even in a generic plan.
   "SELECT count(*) AS total
      FROM file_change AS fc
     WHERE fc.file_id = ?
@@ -458,6 +459,7 @@
   ;; The files of the team are resolved first, so the count filters by
   ;; `file_id`: the planner can prune the partitions of `file_change` when it
   ;; chooses an index scan (with a sequential scan it reads all of them).
+  ;; As in the per-file quota, keep the snapshot kind literal.
   "SELECT count(*) AS total
      FROM file_change AS fc
     WHERE fc.file_id = ANY (SELECT f.id
